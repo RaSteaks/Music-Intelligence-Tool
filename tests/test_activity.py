@@ -9,6 +9,7 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"MusicIntelligenceTool/MusicIntelligenceTool/Backend"))
 from activity_analysis import analyze_activity
+from groove_analysis import analyze_groove
 
 
 class ActivityTests(unittest.TestCase):
@@ -49,6 +50,10 @@ class ActivityTests(unittest.TestCase):
             self.assertTrue(any('无法解码' in warning for warning in partial['warnings']))
             self.assertIn({'source':'vocals', 'start':1, 'end':2}, partial['coverage'])
             self.assertFalse(any(row['source'] == 'drums' for row in partial['coverage']))
+
+            groove = analyze_groove(1, 5, {"stems": stems}, scratch)
+            self.assertIn("鼓轨未能测量。", groove["warnings"])
+            self.assertTrue(all(str(root) not in warning for warning in groove["warnings"]))
 
 
 if __name__ == '__main__':

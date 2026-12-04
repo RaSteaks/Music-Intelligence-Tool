@@ -38,6 +38,8 @@ struct MusicalDetailCard: View {
             ForEach(song.marks.filter { row.relatedIDs?.contains($0.id) == true }) { ref in
                 Button("试听 \(ref.label) · \(timeRangeText(ref.timeRange))") { studio.audition(ref.timeRange) }
             }
+        case "groove_summary", "groove_hit":
+            GroovePattern(studio: studio, song: song, focus: row, onSelect: onSelect)
         case "melody_phrase", "melody_note", "melody_motif", "repetition":
             Button("找相似乐句") { Task { await studio.findMotif(in: studio.selection ?? row.timeRange) } }
         case "motif_hit":
@@ -135,6 +137,62 @@ private struct WordMusicDetail: View {
         studio.edit { doc in
             if let i = doc.marks.firstIndex(where: { $0.id == note.id }) {
                 doc.marks[i].fields["word_owner"] = word.map { ReviewedText(confirmed: $0) }
+            }
+        }
+    }
+}
+
+private struct GroovePattern: View {
+    let studio: Studio
+    let song: SongRecord
+    let focus: Mark
+    let onSelect: (Mark) -> Void
+
+    var body: some View {
+        let start = focus.kind == "groove_hit" ? max(0,focus.start-0.65) : focus.start
+        let end = min(song.duration, focus.kind == "groove_hit" ? focus.end+0.9 : focus.end)
+        if start < end {
+            let hits = song.marks.filter { $0.kind == "groove_hit" && $0.analysisStale != true && $0.start >= start && $0.start < end }
+            let beats = song.marks.filter { ($0.kind == "beat" || $0.kind == "rhythm_beat") && $0.musicEvidence != nil && $0.start >= start && $0.start < end }
+            HStack {
+                VStack(alignment: .leading) { Text("鼓"); Text("贝斯") }.font(.caption)
+                GeometryReader { geometry in
+                    Canvas { context, size in
+                        func x(_ t: Double) -> CGFloat { (t-start)/(end-start)*size.width }
+                        for beat in beats {
+                            var line = Path()
+                            line.move(to: CGPoint(x: x(beat.start), y: 0))
+                            line.addLine(to: CGPoint(x: x(beat.start), y: size.height))
+                            context.stroke(line, with: .color(.secondary.opacity(0.35)), lineWidth: 1)
+                        }
+                        for hit in hits {
+                            for (key,y) in [("drum_s",size.height*0.25), ("bass_s",size.height*0.75)] {
+                                if let t = hit.metrics[key] {
+                                    context.fill(Path(ellipseIn: CGRect(x: x(t)-2, y: y-2, width: 4, height: 4)), with: .color(Tone.sound.color))
+                                }
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { point in
+                        let t = start + min(1, max(0, point.x/max(1,geometry.size.width)))*(end-start)
+                        let source = point.y < geometry.size.height/2 ? "drum_s" : "bass_s"
+                        let nearest = hits.filter { $0.metrics[source] != nil }.min {
+                            abs(($0.metrics[source] ?? t)-t) < abs(($1.metrics[source] ?? t)-t)
+                        }
+                        if let hit = nearest {
+                            onSelect(hit)
+                            studio.chooseStem(source == "drum_s" ? "drums" : "bass")
+                            studio.audition(max(0,hit.start-0.3)...min(song.duration,hit.end+0.6))
+                        }
+                    }
+                }.frame(height: 40).accessibilityLabel("鼓与贝斯的逐次起音，共 \(hits.count) 个位置")
+            }
+            HStack {
+                ForEach(["原曲","drums","bass"], id: \.self) { stem in
+                    Button(["drums":"鼓","bass":"贝斯"][stem] ?? stem) { studio.chooseStem(stem); studio.audition(start...end) }
+                        .disabled(stem != "原曲" && song.stems[stem] == nil)
+                }
             }
         }
     }

@@ -63,7 +63,7 @@ struct AnalysisPreparationSheet: View {
             let features: [ModelFeature]
             switch job {
             case .structure: features = [.base, .structure, .stems]
-            case .acoustics, .rhythm, .harmony, .repetition, .events: features = [.base]
+            case .acoustics, .rhythm, .harmony, .repetition, .events, .groove: features = [.base]
             case .lyrics: features = [.lyrics]
             case .emotion: features = [.emotion]
             case .melody: features = [.melody]

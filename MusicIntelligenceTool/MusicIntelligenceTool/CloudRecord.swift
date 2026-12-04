@@ -88,7 +88,7 @@ struct CloudRun: Codable, Identifiable {
 /// unrelated marks never appear in this representation.
 struct CloudContext: Codable {
     static let maximumBytes = 512 * 1024
-    static let detailKinds: Set<String> = ["acoustic", "beat", "rhythm_beat", "downbeat", "onset", "word", "tempo", "melody_note"]
+    static let detailKinds: Set<String> = ["acoustic", "beat", "rhythm_beat", "downbeat", "onset", "word", "tempo", "melody_note", "groove_hit"]
     struct Item: Codable {
         struct Field: Codable {
             var suggested: String?
@@ -184,8 +184,11 @@ extension SongRecord {
         let dependencies = Set(options?.inputInsightIDs ?? [])
         let compact = options?.compactContext == true
         let items = marks.filter { row in
-            guard (row.kind != "insight" || dependencies.contains(row.id)), row.kind != "pitch",
-                  !(compact && CloudContext.detailKinds.contains(row.kind)) else { return false }
+            guard (row.kind != "insight" || dependencies.contains(row.id)), row.kind != "pitch" else { return false }
+            if compact && CloudContext.detailKinds.contains(row.kind) {
+                // Groove summaries replace the automatic hits. Keep individually reviewed attacks as evidence.
+                guard row.kind == "groove_hit", row.reviewed || row.source == "user" else { return false }
+            }
             // Text and interval measurements cannot be split across disjoint
             // selections. Integrated loudness always belongs to its full span.
             if usesExplicitScopes || row.kind == "loudness" { return scopes.contains { $0.contains(row) } }
@@ -211,12 +214,23 @@ extension SongRecord {
                             question: options?.question,
                             audioReferences: options?.audioSources.map { CloudAudioReference(id: $0.evidenceID, source: $0, range: range) },
                             missingRanges: options?.missingRanges,
-                            warnings: options == nil || usesExplicitScopes ? nil : warnings,
+                            warnings: options == nil || usesExplicitScopes ? nil : cloudWarnings,
                             coverage: options == nil ? nil : coverage?.mapValues { spans in
                                 spans.flatMap { span in scopes.map {
                                     AnalysisCoverage(source: span.source, start: max(span.start, $0.start), end: min(span.end, $0.end))
                                 }.filter { $0.end > $0.start } }
                             })
+    }
+
+    private var cloudWarnings: [String: [String]]? {
+        var safe = warnings
+        // Legacy groove failures appended the decoder command, including local paths.
+        safe?["groove"] = warnings?["groove"]?.map { message in
+            if message.hasPrefix("鼓轨未能测量：") { return "鼓轨未能测量。" }
+            if message.hasPrefix("贝斯轨未能测量：") { return "贝斯轨未能测量。" }
+            return message
+        }
+        return safe
     }
 
     func preparedCloudInput(in range: AnalysisRange, options: CloudTaskOptions?) throws -> (context: CloudContext, data: Data) {

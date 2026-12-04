@@ -17,8 +17,8 @@ struct ReviewCard: View {
     @State private var endText = ""
 
     static let kindTitles: [String: String] = [
-        "melody_source": "固定旋律音源", "local_degree": "局部和声级数", "word_music": "字词与音符",
-        "motif_hit": "相似乐句", "emotion_turn": "听感转折",
+        "melody_source": "固定旋律音源", "local_degree": "局部和声级数", "word_music": "字词与音符", "groove_hit": "鼓与贝斯起音",
+        "groove_summary": "鼓与贝斯统计", "motif_hit": "相似乐句", "emotion_turn": "听感转折",
         "section": "段落", "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "key": "调性",
         "key_region": "局部调性", "modulation": "转调", "emotion": "情绪", "insight": "解读", "loudness": "响度",
         "event": "声部活动", "tempo": "局部速度", "rhythm_summary": "节奏概况", "repetition": "重复片段",
@@ -325,8 +325,9 @@ struct ReviewCard: View {
     static func metricText(_ key: String, value: Double) -> String {
         if key.hasPrefix("mean_") { return "区间均值 · " + metricText(String(key.dropFirst(5)), value: value) }
         let descriptions = [
-            "bar_beat": ("小节内拍位", "拍"), "beat_phase": ("拍内位置", "拍"),
-            "duration_beats": ("持续拍数", "拍"),
+            "bar_beat": ("小节内拍位", "拍"), "beat_phase": ("拍内位置", "拍"), "beat_start_s": ("参考拍起点", "秒"),
+            "drum_s": ("鼓轨起音", "秒"), "bass_s": ("贝斯轨起音", "秒"), "drums_count": ("鼓轨起音数", "次"),
+            "bass_count": ("贝斯轨起音数", "次"), "paired_count": ("同奏候选", "处"), "duration_beats": ("持续拍数", "拍"),
             "before_start_s": ("前窗起点", "秒"), "before_end_s": ("前窗终点", "秒"), "delta_arousal": ("唤醒度变化", ""),
             "delta_valence": ("效价变化", ""), "delta_short_lufs": ("短时响度差", "LU"), "delta_onsets_per_s": ("起音密度差", "次/秒"),
             "matching_note_fraction": ("实际音符匹配比例", ""), "onset_phase_error": ("相对时值偏差", ""), "integrated_lufs": ("综合响度", "LUFS"), "short_lufs": ("短时响度", "LUFS"),

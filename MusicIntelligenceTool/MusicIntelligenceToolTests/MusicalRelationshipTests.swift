@@ -46,6 +46,35 @@ struct MusicalRelationshipTests {
         #expect(!song.marks.contains { $0.id == second.id })
     }
 
+    @Test func grooveRerunsOwnIndividualAttacksAtSelectionEdges() throws {
+        var song = SongRecord(url: URL(fileURLWithPath: "/groove.wav"), duration: 4)
+        func pair(_ drum: Double, _ bass: Double) -> Mark {
+            Mark(kind: "groove_hit", start: min(drum, bass), end: max(drum, bass), source: "分轨频谱起音",
+                 fields: ["label": ReviewedText(suggested: "鼓与贝斯同奏")],
+                 metrics: ["drum_s": drum, "bass_s": bass, "bar_beat": 1])
+        }
+        let left = pair(0.98, 1), right = pair(2, 1.98), reviewed = pair(2.98, 3.01)
+        song.apply(JobResult(marks: [left, right, reviewed], coverage: [AnalysisCoverage(source: "drums", start: 0, end: 4)]),
+                   job: .groove, range: 0..<4)
+        // The narrow selection is in the gap between the attacks and owns neither one.
+        song.apply(JobResult(marks: []), job: .groove, range: 0.985..<0.995)
+        #expect(song.marks.contains(left))
+        let refreshed = Mark(kind: "groove_hit", start: 1, end: 1, source: "分轨频谱起音", metrics: ["bass_s": 1])
+        song.apply(JobResult(marks: [refreshed]), job: .groove, range: 1..<2)
+        let early = try #require(song.marks.first { $0.id == left.id })
+        let late = try #require(song.marks.first { $0.id == right.id })
+        #expect(early.start == 0.98 && early.end == 0.98 && early.metrics == ["drum_s": 0.98, "bar_beat": 1])
+        #expect(late.start == 2 && late.end == 2 && late.metrics == ["drum_s": 2])
+        #expect(song.marks.contains(refreshed))
+        let index = try #require(song.marks.firstIndex { $0.id == reviewed.id })
+        song.marks[index].fields["label"]?.confirmed = "人工同奏"
+        for _ in 0..<2 { song.apply(JobResult(marks: []), job: .groove, range: 3..<4) }
+        #expect(song.marks.first { $0.id == reviewed.id }?.label == "人工同奏")
+        #expect(song.marks.first { $0.id == reviewed.id }?.analysisStale == true)
+        let active = song.marks.filter { $0.kind == "groove_hit" && $0.analysisStale != true }
+        #expect(active.filter { $0.metrics["drum_s"] == 2.98 }.count == 1)
+    }
+
     @Test func activityChangesInvalidateOnlyOverlappingAutomaticMelody() throws {
         var song = SongRecord(url: URL(fileURLWithPath: "/song.wav"), duration: 8)
         song.stems["vocals"] = "/vocals.wav"

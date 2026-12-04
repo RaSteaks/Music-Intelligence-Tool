@@ -201,7 +201,7 @@ def melody_for_range(original, record, start, end, mode, scratch):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("job", choices=["structure", "acoustics", "harmony", "rhythm", "repetition", "melody", "lyrics", "emotion", "events", "alignment"])
+    parser.add_argument("job", choices=["structure", "acoustics", "harmony", "rhythm", "repetition", "melody", "lyrics", "emotion", "events", "alignment", "groove"])
     for name in ("record", "output", "runtime"):
         parser.add_argument(name)
     parser.add_argument("start", type=float)
@@ -222,6 +222,9 @@ def main():
             result = emotions(source, start, end, runtime, scratch, sections)
         elif args.job == "melody":
             result = melody_for_range(source, record, start, end, args.melody_source, scratch)
+        elif args.job == "groove":
+            from groove_analysis import analyze_groove
+            result = analyze_groove(start, end, record, scratch)
         elif args.job == "events":
             from activity_analysis import analyze_activity
             result = analyze_activity(source, start, end, record.get("stems", {}), scratch, record.get("bpm"))

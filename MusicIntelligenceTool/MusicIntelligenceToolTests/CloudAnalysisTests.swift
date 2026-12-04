@@ -241,6 +241,37 @@ struct CloudAnalysisTests {
         #expect(updated.emotionWindowIDs.isEmpty && updated.insightIDs.isEmpty && updated.metrics["mean_valence"] == nil)
     }
 
+    @Test func grooveDetailFitsCloudRequestsAndLegacyDecoderPathsStayLocal() throws {
+        var song = SongRecord(url: URL(fileURLWithPath: "/local/fixture.wav"), duration: 300)
+        for i in 0..<2400 {
+            let t = Double(i) / 8
+            song.marks.append(Mark(kind: "groove_hit", start: t, end: t, source: "分轨频谱起音",
+                                   fields: ["label": ReviewedText(suggested: "鼓轨起音")],
+                                   metrics: ["drum_s": t, "beat_start_s": floor(t * 2) / 2,
+                                             "beat_phase": (t * 2).truncatingRemainder(dividingBy: 1),
+                                             "bar_beat": (t * 2).truncatingRemainder(dividingBy: 4) + 1]))
+        }
+        let reviewed = Mark.manual("groove_hit", from: 10, to: 10, label: "听到的鼓点")
+        let summary = Mark(kind: "groove_summary", start: 0, end: 300, source: "分轨频谱起音", metrics: ["drums_count": 2400])
+        song.marks += [reviewed, summary]
+        song.warnings = ["groove": ["鼓轨未能测量：Command ['ffmpeg', '/private/confidential-take.wav']",
+                                   "贝斯轨未能测量：decoder failed for /private/confidential-take.wav", "缺少贝斯轨，未测量该声部。"]]
+        let range = AnalysisRange(start: 0, end: 300)
+        #expect(try song.cloudContext(in: range, options: CloudTaskOptions()).data().count > CloudContext.maximumBytes)
+        var model = ModelConnection()
+        model.model = "fixture"
+        for compact in [false, true] {
+            let input = try song.preparedCloudInput(in: range, options: CloudTaskOptions(compactContext: compact))
+            #expect(input.data.count <= CloudContext.maximumBytes)
+            #expect(input.context.items.contains { $0.id == reviewed.id } && input.context.items.contains { $0.id == summary.id })
+            if !compact { #expect((input.context.omittedDetailCounts?["groove_hit"] ?? 0) > 0) }
+            let request = try CloudClient().makeRequest(connection: model, key: "fixture", context: input.context, task: .overview)
+            let body = String(decoding: try #require(request.httpBody), as: UTF8.self)
+            #expect(!body.contains("confidential-take") && !body.contains("ffmpeg"))
+            #expect(input.context.warnings?["groove"] == ["鼓轨未能测量。", "贝斯轨未能测量。", "缺少贝斯轨，未测量该声部。"])
+        }
+    }
+
     @Test func denseSelectionFitsOneRequestAndKeepsReviewedEvidence() async throws {
         let fixture = try await CloudFixture(); defer { fixture.stop() }
         let song = try fixture.song()

@@ -26,6 +26,7 @@ struct CatalogCategory: Identifiable {
         .init(id: "chord", title: "和弦", icon: "pianokeys", group: .music, job: .harmony, detail: "核对调性、转调和和弦候选"),
         .init(id: "rhythm", title: "节奏与律动", icon: "metronome", group: .music, job: .rhythm, detail: "查看速度变化、拍号和律动线索"),
         .init(id: "word_music", title: "字词与拍点", icon: "text.word.spacing", group: .music, job: .alignment, detail: "试听一个字的音符、拍位和时长"),
+        .init(id: "groove", title: "鼓与贝斯", icon: "waveform", group: .music, job: .groove, detail: "试听两条分轨的起音与同奏拍位"),
         .init(id: "repetition", title: "重复关系", icon: "repeat", group: .music, job: .repetition, detail: "找到相似片段并对照试听"),
         .init(id: "melody", title: "旋律与音域", icon: "music.note", group: .music, job: .melody, detail: "查看音符、乐句和检测到的音域"),
         .init(id: "insight", title: "解读", icon: "sparkles", group: .interpretation, job: nil, detail: "查看外部模型的结论与依据"),
@@ -44,7 +45,7 @@ struct CatalogCategory: Identifiable {
         }
         return song.marks.filter { row in
             row.kind == tab ||
-            (tab == "emotion" && row.kind == "emotion_turn") ||
+            (tab == "emotion" && row.kind == "emotion_turn") || (tab == "groove" && ["groove_hit","groove_summary"].contains(row.kind)) ||
             (tab == "chord" && ["key", "key_region", "modulation", "local_degree"].contains(row.kind)) ||
             (tab == "rhythm" && ["rhythm_summary", "tempo"].contains(row.kind)) ||
             (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source", "motif_hit"].contains(row.kind)) ||

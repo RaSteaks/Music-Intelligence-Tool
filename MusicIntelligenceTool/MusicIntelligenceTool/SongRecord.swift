@@ -74,6 +74,26 @@ struct Mark: Codable, Identifiable, Equatable {
     func overlaps(_ range: Range<Double>) -> Bool {
         start == end ? range.contains(start) : start < range.upperBound && end > range.lowerBound
     }
+
+    fileprivate func measuredIn(_ range: Range<Double>) -> Bool {
+        guard kind == "groove_hit" else { return overlaps(range) }
+        // A pair owns two instantaneous attacks, including the one at its displayed end.
+        return metrics["drum_s"].map(range.contains) == true || metrics["bass_s"].map(range.contains) == true
+    }
+
+    fileprivate func grooveRemainder(outside range: Range<Double>) -> Mark? {
+        guard kind == "groove_hit", let drum = metrics["drum_s"], let bass = metrics["bass_s"],
+              range.contains(drum) != range.contains(bass) else { return nil }
+        let keepDrum = !range.contains(drum)
+        let time = keepDrum ? drum : bass
+        // Beat metrics describe the earlier attack. They cannot be transferred to the later one.
+        var kept = time == start ? metrics : [:]
+        kept.removeValue(forKey: keepDrum ? "bass_s" : "drum_s")
+        kept[keepDrum ? "drum_s" : "bass_s"] = time
+        return Mark(id: reviewed ? UUID().uuidString : id, kind: kind, start: time, end: time, source: source,
+                    fields: ["label": ReviewedText(suggested: keepDrum ? "鼓轨起音" : "贝斯轨起音")],
+                    metrics: kept, analysisStale: analysisStale)
+    }
     static func manual(_ kind: String, from: Double, to: Double, label: String) -> Mark {
         // An empty label is an unfilled slot, not a confirmed clear.
         Mark(kind: kind, start: from, end: to, source: "user", startConfirmed: true, endConfirmed: true,
@@ -147,7 +167,7 @@ extension Mark {
 }
 
 enum AnalysisJob: String, CaseIterable, Identifiable {
-    case structure, acoustics, rhythm, harmony, repetition, melody, lyrics, emotion, events, alignment
+    case structure, acoustics, rhythm, harmony, repetition, melody, lyrics, emotion, events, alignment, groove
     var id: Self { self }
     var requiresWholeTrack: Bool { self == .structure || self == .repetition }
     var title: String {
@@ -160,6 +180,7 @@ enum AnalysisJob: String, CaseIterable, Identifiable {
         case .melody: "主导旋律与音域"
         case .lyrics: "逐句歌词"
         case .emotion: "情绪标签与走势"
+        case .groove: "鼓与贝斯的拍位配合"
         case .events: "声部活动与停顿"
         case .alignment: "歌词字词对齐"
         }
@@ -175,6 +196,7 @@ enum AnalysisJob: String, CaseIterable, Identifiable {
         case .lyrics: ["lyric", "word"]
         case .emotion: ["emotion"]
         case .events: ["event"]
+        case .groove: ["groove_hit", "groove_summary"]
         case .alignment: ["word"]
         }
     }
@@ -334,13 +356,13 @@ struct SongRecord: Codable {
         // WhisperX only processes complete lines. A selection can cut across a neighbouring lyric.
         let partialLines = Set(lyrics.filter { $0.overlaps(range) && ($0.start < range.lowerBound || $0.end > range.upperBound) }.map(\.id))
         let existing = marks.filter { row in
-            guard job.kinds.contains(row.kind), row.overlaps(range) else { return false }
+            guard job.kinds.contains(row.kind), row.measuredIn(range) else { return false }
             if row.kind == "word", !partialLines.isEmpty, let owner = row.owningLyricID(in: lyrics) { return !partialLines.contains(owner) }
             return true
         }
         let existingIDs = Set(existing.map(\.id))
         let wordPredecessors = job == .alignment ? alignedWordPredecessors(for: result.marks, replacing: existing, lyrics: lyrics) : [:]
-        let refreshable = [AnalysisJob.events, .rhythm, .harmony, .repetition, .melody, .emotion].contains(job)
+        let refreshable = [AnalysisJob.events, .rhythm, .harmony, .repetition, .melody, .emotion, .groove].contains(job)
         let oldRhythmBeats = marks.filter { $0.kind == "rhythm_beat" }.map(\.start)
         let previousActivity = job == .events ? melodyVocalActivity : []
         // Constant interval candidates can retain their unanalysed portions.
@@ -355,6 +377,16 @@ struct SongRecord: Codable {
         marks.removeAll { existingIDs.contains($0.id) && !$0.reviewed
             && !(keepSections && $0.kind == "section") && !(job == .harmony && !full && $0.kind == "key") }
         marks += remaining
+        if job == .groove {
+            // Preserve reviewed pairs for inspection. An exact new measurement below reactivates them.
+            for i in marks.indices where existingIDs.contains(marks[i].id) && marks[i].kind == "groove_hit" && marks[i].source != "user" {
+                marks[i].analysisStale = true
+            }
+            marks += existing.compactMap { row in
+                if row.reviewed && (row.analysisStale == true || row.source == "user") { return nil }
+                return row.grooveRemainder(outside: range)
+            }
+        }
         for item in result.marks where item.start >= range.lowerBound && item.start < range.upperBound {
             var row = item
             row.end = min(row.end, range.upperBound)
@@ -372,8 +404,13 @@ struct SongRecord: Codable {
             if job == .harmony && !full && row.kind == "key" { row.kind = "key_region" }
             if row.kind == "section" && (keepSections || !full) { continue }
             if let old = existing.first(where: { old in
-                old.reviewed && old.kind == row.kind && old.start < row.end && old.end > row.start
-                    && (row.kind != "event" || old.fields["event_type"]?.value == row.fields["event_type"]?.value)
+                guard old.reviewed, old.kind == row.kind else { return false }
+                if row.kind == "groove_hit" {
+                    // Coincident hits are points with zero length, so interval overlap alone cannot refresh them.
+                    return old.metrics["drum_s"] == row.metrics["drum_s"] && old.metrics["bass_s"] == row.metrics["bass_s"]
+                }
+                return old.start < row.end && old.end > row.start &&
+                    (row.kind != "event" || old.fields["event_type"]?.value == row.fields["event_type"]?.value)
             }) {
                 if refreshable, old.source != "user", old.start == row.start, old.end == row.end, old.relatedIDs == row.relatedIDs,
                    let index = marks.firstIndex(where: { $0.id == old.id }) {
@@ -401,6 +438,7 @@ struct SongRecord: Codable {
             bpm = result.bpm
             if let stems = result.stems {
                 self.stems = stems
+                invalidateAnalysis(.groove)
                 invalidateAnalysis(.events)
                 invalidateAnalysis(.melody)
             }
@@ -413,6 +451,7 @@ struct SongRecord: Codable {
         if job == .events { invalidateMelody(afterVocalActivity: previousActivity) }
         if job == .rhythm, !marks.contains(where: { $0.kind == "beat" }), oldRhythmBeats != marks.filter({ $0.kind == "rhythm_beat" }).map(\.start) {
             invalidateAnalysis(.harmony)
+            invalidateAnalysis(.groove)
         }
         if warnings == nil { warnings = [:] }
         warnings?[job.rawValue] = result.warnings ?? []

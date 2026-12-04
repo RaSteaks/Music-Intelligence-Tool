@@ -128,7 +128,7 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
     """Query [start_s,end_s) in original audio seconds. Types: section, beat, downbeat, onset, acoustic,
     emotion, chord, key, key_region, modulation, lyric, word, note, insight, loudness, event,
     rhythm_beat, tempo, rhythm_summary, repetition, pitch, melody_note, melody_summary, melody_phrase, melody_motif,
-    local_degree, word_music, emotion_turn, motif_hit. Stale or rejected suggestions are
+    local_degree, word_music, emotion_turn, motif_hit, groove_hit, groove_summary. Stale or rejected suggestions are
     excluded unless the field has a human confirmation. Hints are separate from confirmed values.
     A relation matches any of its occurrences and is returned once, with the actual occurrence ranges."""
     if not (math.isfinite(start_s) and math.isfinite(end_s) and 0 <= start_s < end_s):

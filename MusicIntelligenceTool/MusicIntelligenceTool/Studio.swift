@@ -570,6 +570,7 @@ final class Studio {
             switch job {
             case .alignment: return record.marks.filter { $0.kind == "lyric" && $0.start >= bounds.lowerBound && $0.end <= bounds.upperBound }
             case .melody: return record.marks.filter { $0.kind == "melody_source" && $0.overlaps(scope) }
+            case .groove: return record.marks.filter { ["beat","rhythm_beat","downbeat"].contains($0.kind) && $0.overlaps(scope) }
             default: return []
             }
         }
