@@ -37,6 +37,7 @@ struct AnalysisPreparationSheet: View {
     let studio: Studio
     let request: AnalysisRequest
     @Environment(\.dismiss) private var dismiss
+    @State private var melodySource = "follow"
     @State private var wholeTrack: Bool
 
     init(studio: Studio, request: AnalysisRequest) {
@@ -113,6 +114,14 @@ struct AnalysisPreparationSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                if request.jobs.contains(.melody) {
+                    Picker("旋律音源", selection: $melodySource) {
+                        Text("跟随主旋律").tag("follow")
+                        Text("此范围固定原曲").tag("original")
+                        Text("清除此范围的固定音源").tag("clear")
+                        if studio.song?.stems["vocals"] != nil { Text("固定人声轨").tag("vocals") }
+                    }
+                }
                 Section("所需功能") {
                     LabeledContent("FFmpeg", value: models.ffmpeg == nil ? (models.isBusy ? "正在检查" : "待安装") : "已就绪")
                     if models.ffmpeg == nil && !models.isBusy {
@@ -170,7 +179,7 @@ struct AnalysisPreparationSheet: View {
 
     private func start(_ jobs: [AnalysisJob]) {
         guard !jobs.isEmpty, jobs.allSatisfy(ready.contains) else { return }
-        studio.run(jobs, range: scope.range)
+        studio.run(jobs, range: scope.range, melodySource: melodySource)
         dismiss()
     }
 }

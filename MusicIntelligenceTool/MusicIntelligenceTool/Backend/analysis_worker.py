@@ -156,6 +156,38 @@ def emotions(source, start, end, runtime, scratch, sections):
     return {"marks": rows}
 
 
+def melody_for_range(original, record, start, end, mode, scratch):
+    from melody_analysis import analyze_melody
+
+    vocals = record.get("stems", {}).get("vocals")
+    has_vocals = bool(vocals and Path(vocals).is_file())
+    overrides, vocal_activity = [], []
+    if mode == "follow":
+        for row in record.get("marks", []):
+            activity = row["fields"].get("event_type", {})
+            suggested = None if activity.get("rejected") or (activity.get("origin") or {}).get("stale") else activity.get("suggested")
+            if row["kind"] == "event" and not row.get("analysisStale") and activity.get("confirmed", suggested) == "vocals":
+                vocal_activity.append((row["start"], row["end"]))
+            preferred = row["fields"].get("audio_source", {}).get("confirmed")
+            if row["kind"] == "melody_source" and preferred in ("original", "vocals") and row["start"] < end and start < row["end"]:
+                overrides.append((max(start, row["start"]), min(end, row["end"]), preferred))
+    edges = sorted({start, end, *(t for lo, hi, _ in overrides for t in (lo, hi))})
+    combined = {"marks": [], "coverage": [], "warnings": []}
+    for lo, hi in zip(edges, edges[1:]):
+        preferred = next((source for a, z, source in overrides if a <= lo and z >= hi), mode)
+        if preferred == "vocals" and not has_vocals:
+            combined["warnings"].append(f"{lo:.2f}–{hi:.2f} 秒固定的人声轨不可用。")
+            continue
+        use_vocals = has_vocals and preferred != "original"
+        clip = scratch/"melody.wav"
+        cut(vocals if use_vocals else original, clip, lo, hi-lo)
+        result = analyze_melody(clip, lo, hi-lo, use_vocals, original if use_vocals and preferred == "follow" else None, scratch, vocal_activity)
+        for key in combined:
+            combined[key].extend(result.get(key, []))
+    combined["warnings"] = list(dict.fromkeys(combined["warnings"]))
+    return combined
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("job", choices=["structure", "acoustics", "harmony", "rhythm", "repetition", "melody", "lyrics", "emotion", "events", "alignment"])
@@ -163,6 +195,7 @@ def main():
         parser.add_argument(name)
     parser.add_argument("start", type=float)
     parser.add_argument("end", type=float)
+    parser.add_argument("--melody-source", choices=["follow", "original", "vocals"], default="follow")
     args = parser.parse_args()
     record = json.loads(Path(args.record).read_text())
     cache = Path(args.record).parent
@@ -176,13 +209,16 @@ def main():
         elif args.job == "emotion":
             sections = [(r["start"], r["end"]) for r in record["marks"] if r["kind"] == "section"]
             result = emotions(source, start, end, runtime, scratch, sections)
+        elif args.job == "melody":
+            result = melody_for_range(source, record, start, end, args.melody_source, scratch)
         elif args.job == "events":
             from activity_analysis import analyze_activity
             result = analyze_activity(source, start, end, record.get("stems", {}), scratch, record.get("bpm"))
         else:
             clip = scratch/"clip.wav"
-            if args.job in ("lyrics", "alignment", "melody"):
-                source = Path(record.get("stems", {}).get("vocals", source))
+            vocals = record.get("stems", {}).get("vocals")
+            if args.job in ("lyrics", "alignment") and vocals and Path(vocals).is_file():
+                source = Path(vocals)
             if args.job == "acoustics":
                 from audio_metrics import measurement_codec
                 cut(source, clip, start, end-start, codec=measurement_codec(source))
@@ -198,9 +234,6 @@ def main():
             elif args.job == "repetition":
                 from repetition_analysis import analyze_repetition
                 result = analyze_repetition(clip, end-start, record)
-            elif args.job == "melody":
-                from melody_analysis import analyze_melody
-                result = analyze_melody(clip, start, end-start, "vocals" in record.get("stems", {}))
             else:
                 result = acoustic_or_harmony(clip, args.job, start, end-start, record)
         Path(args.output).write_text(json.dumps(result, allow_nan=False), encoding="utf-8")

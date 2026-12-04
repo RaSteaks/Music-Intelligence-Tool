@@ -379,6 +379,9 @@ final class Studio {
         let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
         let updated = Dictionary(uniqueKeysWithValues: current.marks.map { ($0.id, $0) })
         let changed = Set(previous.keys).union(updated.keys).filter { previous[$0] != updated[$0] }
+        if changed.contains(where: { previous[$0]?.kind == "event" || updated[$0]?.kind == "event" }), let song {
+            current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
+        }
         if old.filter({ $0.kind == "section" }).map(\.end) != current.sections.map(\.end) {
             current.invalidateAnalysis(.emotion)
             current.invalidateAnalysis(.repetition)
@@ -396,6 +399,10 @@ final class Studio {
         guard let entry = history.last, var current = song else { return false }
         current.marks.removeAll { entry.affected.contains($0.id) }
         current.marks += entry.prior
+        if let song, entry.prior.contains(where: { $0.kind == "event" }) ||
+            song.marks.contains(where: { entry.affected.contains($0.id) && $0.kind == "event" }) {
+            current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
+        }
         do {
             try current.save(in: root)
             history.removeLast()
@@ -524,8 +531,12 @@ final class Studio {
         } catch { notice = error.localizedDescription; return nil }
     }
 
-    func run(_ jobs: [AnalysisJob], range: ClosedRange<Double>? = nil, skipCompleted: Bool = false) {
+    func run(_ jobs: [AnalysisJob], range: ClosedRange<Double>? = nil, skipCompleted: Bool = false, melodySource: String = "follow") {
         guard !jobs.isEmpty, activeJob == nil, !modelEnvironment.isModifyingFiles, let song else { return }
+        let requested = range ?? 0...song.duration
+        if jobs.contains(.melody), melodySource != "follow" {
+            guard edit({ $0.setMelodySource(melodySource, in: requested) }) else { return }
+        }
         skipCompletedJobs = skipCompleted
         lastAnalysisResult = nil
         startedJobs = []
@@ -554,7 +565,23 @@ final class Studio {
         let out = dir.appendingPathComponent(runID+".json")
         let log = dir.appendingPathComponent(job.rawValue+".log")
         let sourceSections = doc.sections.map { [$0.start, $0.end] }
-        let sourceLyrics = doc.marks.filter { $0.kind == "lyric" }
+        func inputMarks(_ record: SongRecord) -> [Mark] {
+            let scope = bounds.lowerBound..<bounds.upperBound
+            switch job {
+            case .alignment: return record.marks.filter { $0.kind == "lyric" }
+            case .melody: return record.marks.filter { $0.kind == "melody_source" && $0.overlaps(scope) }
+            default: return []
+            }
+        }
+        let sourceMarks = inputMarks(doc)
+        func sourceActivity(_ record: SongRecord) -> [AnalysisRange] {
+            guard job == .melody, record.stems["vocals"] != nil else { return [] }
+            return record.melodyVocalActivity.compactMap { span in
+                let overlap = AnalysisRange(start: max(span.start, bounds.lowerBound), end: min(span.end, bounds.upperBound))
+                return overlap.duration > 0 ? overlap : nil
+            }
+        }
+        let previousActivity = sourceActivity(doc)
         do {
             guard bounds.upperBound > bounds.lowerBound else { throw StudioError.message("请选择有时长的区间。") }
             let python: String
@@ -583,8 +610,8 @@ final class Studio {
                             throw StudioError.message(String(lines?.last?.suffix(240) ?? "进程退出"))
                         }
                         let result = try JSONDecoder().decode(JobResult.self, from: Data(contentsOf: out))
-                        if job == .alignment && sourceLyrics != current.marks.filter({ $0.kind == "lyric" }) {
-                            current.status[job.rawValue] = "待更新"
+                        if sourceMarks != inputMarks(current) || previousActivity != sourceActivity(current) {
+                            current.invalidateAnalysis(job, in: bounds.lowerBound..<bounds.upperBound)
                         } else {
                             current.apply(result, job: job, range: bounds.lowerBound..<bounds.upperBound)
                             if [.emotion, .repetition, .harmony].contains(job) && sourceSections != current.sections.map({ [$0.start, $0.end] }) {

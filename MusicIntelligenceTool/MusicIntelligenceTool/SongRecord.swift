@@ -194,6 +194,16 @@ struct AnalysisCoverage: Codable, Equatable {
     var end: Double
 }
 
+extension AnalysisCoverage {
+    func excluding(_ range: Range<Double>) -> [Self] {
+        if end <= range.lowerBound || start >= range.upperBound { return [self] }
+        var parts: [Self] = []
+        if start < range.lowerBound { parts.append(Self(source: source, start: start, end: range.lowerBound)) }
+        if end > range.upperBound { parts.append(Self(source: source, start: range.upperBound, end: end)) }
+        return parts
+    }
+}
+
 struct SectionAnalysis: Codable, Equatable {
     var summary: String
     var metrics: [String: Double]
@@ -310,6 +320,7 @@ struct SongRecord: Codable {
         let existing = marks.filter { job.kinds.contains($0.kind) && $0.overlaps(range) }
         let refreshable = [AnalysisJob.events, .rhythm, .harmony, .repetition, .melody, .emotion].contains(job)
         let oldRhythmBeats = marks.filter { $0.kind == "rhythm_beat" }.map(\.start)
+        let previousActivity = job == .events ? melodyVocalActivity : []
         // Constant interval candidates can retain their unanalysed portions.
         // Whole-range summaries and phrases cannot be trimmed this way.
         let splittable: Set<String> = ["event", "chord", "melody_note", "pitch", "tempo"]
@@ -367,6 +378,7 @@ struct SongRecord: Codable {
             }
         }
         if job == .harmony && full { key = result.key }
+        if job == .events { invalidateMelody(afterVocalActivity: previousActivity) }
         if job == .rhythm, !marks.contains(where: { $0.kind == "beat" }), oldRhythmBeats != marks.filter({ $0.kind == "rhythm_beat" }).map(\.start) {
             invalidateAnalysis(.harmony)
         }
@@ -374,13 +386,7 @@ struct SongRecord: Codable {
         warnings?[job.rawValue] = result.warnings ?? []
         if let measured = result.coverage {
             let previous = coverage?[job.rawValue] ?? []
-            let retained = previous.flatMap { old -> [AnalysisCoverage] in
-                if old.end <= range.lowerBound || old.start >= range.upperBound { return [old] }
-                var parts: [AnalysisCoverage] = []
-                if old.start < range.lowerBound { parts.append(AnalysisCoverage(source: old.source, start: old.start, end: range.lowerBound)) }
-                if old.end > range.upperBound { parts.append(AnalysisCoverage(source: old.source, start: range.upperBound, end: old.end)) }
-                return parts
-            }
+            let retained = previous.flatMap { $0.excluding(range) }
             if coverage == nil { coverage = [:] }
             coverage?[job.rawValue] = retained + measured
         }
@@ -391,15 +397,16 @@ struct SongRecord: Codable {
         status[job.rawValue] = result.marks.isEmpty ? "无可靠结果" : "完成"
     }
 
-    mutating func invalidateAnalysis(_ job: AnalysisJob, kinds: Set<String>? = nil) {
+    mutating func invalidateAnalysis(_ job: AnalysisJob, kinds: Set<String>? = nil, in range: Range<Double>? = nil) {
         guard status[job.rawValue] != nil else { return }
         status[job.rawValue] = "待更新"
         completedRanges?.removeValue(forKey: job.rawValue)
         if job == .harmony && (kinds == nil || kinds?.contains("key") == true) { key = nil }
         for index in marks.indices where (kinds ?? job.kinds).contains(marks[index].kind) && marks[index].source != "user" {
-            marks[index].analysisStale = true
+            if range.map({ marks[index].overlaps($0) }) ?? true { marks[index].analysisStale = true }
         }
-        coverage?[job.rawValue] = []
+        let previous = coverage?[job.rawValue] ?? []
+        coverage?[job.rawValue] = range.map { scope in previous.flatMap { $0.excluding(scope) } } ?? []
     }
 
     func summary(for section: Mark) -> String {

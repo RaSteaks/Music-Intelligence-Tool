@@ -581,9 +581,12 @@ final class WaveCanvas: NSView {
         let pitchLow = floor(pitches.min() ?? 48)
         let pitchHigh = max(pitchLow + 12, ceil(pitches.max() ?? 84))
         if !pitches.isEmpty {
-            text("旋律候选 · MIDI \(Int(pitchLow))–\(Int(pitchHigh))",
-                 NSRect(x: bounds.width - 168, y: CanvasLayout.waveTop, width: 160, height: 14),
+            text("人声音高", NSRect(x: bounds.width-194, y: CanvasLayout.waveTop, width: 48, height: 14),
                  font: .systemFont(ofSize: 10), color: Tone.machine.ns, align: .right)
+            text("原曲音高", NSRect(x: bounds.width-146, y: CanvasLayout.waveTop, width: 48, height: 14),
+                 font: .systemFont(ofSize: 10), color: Tone.sound.ns, align: .right)
+            text("MIDI \(Int(pitchLow))–\(Int(pitchHigh))", NSRect(x: bounds.width-97, y: CanvasLayout.waveTop, width: 89, height: 14),
+                 font: .systemFont(ofSize: 10), color: Tone.pencil.ns, align: .right)
         }
         for row in rows {
             let xx = x(row.start)
@@ -595,7 +598,7 @@ final class WaveCanvas: NSView {
                 line(.init(x: xx, y: mid + half), .init(x: xx, y: mid + half - length), color)
             } else if row.kind == "pitch", row.analysisStale != true, let pitch = row.metrics["midi_pitch"] {
                 let y = mid + half - (pitch - pitchLow)/(pitchHigh - pitchLow)*half*2
-                line(.init(x: xx, y: y), .init(x: x(row.end), y: y), Tone.machine.ns.withAlphaComponent(alpha), width: 1.5)
+                line(.init(x: xx, y: y), .init(x: x(row.end), y: y), (row.fields["audio_source"]?.value == "vocals" ? Tone.machine.ns : Tone.sound.ns).withAlphaComponent(alpha), width: 1.5)
             } else if let lane = layout.lanes.firstIndex(of: CanvasLayout.laneKey(row)) {
                 // Lanes scrolled out of view are neither drawn nor hit-tested.
                 guard layout.visibleLanes.contains(lane) else { continue }

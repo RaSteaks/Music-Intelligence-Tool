@@ -44,7 +44,7 @@ struct CatalogCategory: Identifiable {
         return song.marks.filter { row in
             row.kind == tab || (tab == "chord" && ["key", "key_region", "modulation"].contains(row.kind)) ||
             (tab == "rhythm" && ["rhythm_summary", "tempo"].contains(row.kind)) ||
-            (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif"].contains(row.kind)) ||
+            (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source"].contains(row.kind)) ||
             (tab == "event" && row.kind == "insight" && row.fields["category"]?.value == "event")
         }.sorted { $0.start < $1.start }
     }

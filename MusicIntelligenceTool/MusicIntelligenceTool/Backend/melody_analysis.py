@@ -1,7 +1,8 @@
 """Predominant melody extraction using Essentia's polyphonic Melodia algorithm."""
 import math
+from bisect import bisect_left
 
-from analysis_support import mark
+from analysis_support import cut, mark
 
 
 def note_name(midi):
@@ -9,7 +10,7 @@ def note_name(midi):
     return names[int(round(midi)) % 12] + str(int(round(midi)) // 12 - 1)
 
 
-def analyze_melody(audio, offset, duration, vocal_stem=False):
+def pitch_frames(audio, offset, duration, vocal_stem, intervals=None):
     import numpy as np
     import soundfile as sf
     from essentia_runtime import vector_algorithm
@@ -32,7 +33,7 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
     source = "Essentia Melodia / " + ("vocals" if vocal_stem else "mix")
     if not vocal_stem:
         warnings.append("分析原混音中的主导旋律候选；伴奏、低音和多条旋律可能造成误选。有人声分轨时优先使用人声轨。")
-    rows, points = [], []
+    rows = []
     actual_duration = min(duration, len(y)/sr)
     if actual_duration < duration - .05:
         warnings.append(f"源音轨只覆盖到原曲 {offset+actual_duration:.2f} 秒，后续区间未分析。")
@@ -40,6 +41,8 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
     # interval is published, so repeated frames cannot double-count coverage.
     for core in np.arange(0, actual_duration, 30):
         stop = min(core+30, actual_duration)
+        if intervals is not None and not any(lo < offset+stop and offset+core < hi for lo, hi in intervals):
+            continue
         lo, hi = max(0, core-1), min(actual_duration, stop+1)
         original = y[int(lo*sr):int(hi*sr)]
         if len(original) < 2048 or np.max(np.abs(original)) < 1e-5:
@@ -73,28 +76,75 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
             strength = float(np.median(salience[valid]))
             rows.append(mark("pitch", offset+t, offset+end, source, note_name(midi),
                              {"frequency_hz": hz, "midi_pitch": midi, "pitch_salience": strength, "periodicity": periodicity, "resolution_s": step}))
-            points.append((float(t), float(end), midi, strength))
-    if not points:
-        return {"marks": [], "warnings": warnings + ["未检出可靠的主导音高，旋律结果留空。"],
-                "coverage": [{"source": "vocals" if vocal_stem else "original", "start": offset, "end": offset+actual_duration}]}
+    return rows, actual_duration, warnings
+
+
+def analyze_melody(audio, offset, duration, vocal_stem=False, mix=None, scratch=None, vocal_activity=()):
+    import numpy as np
+
+    rows, actual_duration, warnings = pitch_frames(audio, offset, duration, vocal_stem)
+    coverage = [{"source": "vocals" if vocal_stem else "original", "start": offset, "end": offset+actual_duration}]
+    if vocal_stem and mix is not None:
+        # Short consonants and breaths belong to the vocal phrase. Only probe sustained gaps.
+        edges = [(offset, offset)] + [(r["start"], r["end"]) for r in rows] + [(offset+duration, offset+duration)]
+        gaps = [(lo, hi) for (_, lo), (hi, _) in zip(edges, edges[1:]) if hi-lo >= .65]
+        mix_frames = []
+        if gaps:
+            # Melodia selects contours using context beyond the rest itself. Keep the
+            # original core windows and skip computation for cores with no missing lead.
+            clip = scratch / "lead-mix.wav"
+            cut(mix, clip, offset, duration)
+            mix_frames, measured, _ = pitch_frames(clip, offset, duration, False, gaps)
+        times = [frame["start"] for frame in mix_frames]
+        for lo, hi in gaps:
+            stop = min(hi, offset+measured)
+            if stop > lo:
+                coverage.append({"source": "original", "start": lo, "end": stop})
+            frames = [r for r in mix_frames[bisect_left(times,lo-1e-9):bisect_left(times,stop)]
+                      if r["end"] <= stop+1e-9 and r["metrics"]["periodicity"] >= .5]
+            # Unpitched singing (e.g. spoken delivery) can still have loud accompaniment.
+            active = [(a, b) for a, b in vocal_activity if a < hi and lo < b]
+            if active:
+                frames = [r for r in frames if not any(a <= (r["start"]+r["end"])/2 < b for a, b in active)]
+            # Require stable, changing pitches within each audible run; a drone or sparse
+            # spectral ridge in a vocal rest is weak evidence of an instrumental lead.
+            runs = []
+            for frame in frames:
+                if not runs or frame["start"] - runs[-1][-1]["end"] > .15:
+                    runs.append([])
+                runs[-1].append(frame)
+            for run in runs:
+                pitches = [r["metrics"]["midi_pitch"] for r in run]
+                bins, counts = np.unique(np.rint(pitches), return_counts=True)
+                if len(run) >= 8 and len(bins[counts >= 3]) >= 2 and np.median(pitches) >= 43:
+                    rows.extend(run)
+        rows.sort(key=lambda r: r["start"])
+        actual_duration = max(c["end"] for c in coverage) - offset
+    if not rows:
+        return {"marks": [], "warnings": warnings + ["未检出可靠的主导音高。"], "coverage": coverage}
+
+    source = rows[0]["source"]
+    if any(r["source"] != source for r in rows):
+        source = "Essentia Melodia / 跟随主旋律"
+    points = [(r["start"]-offset, r["end"]-offset, r["metrics"]["midi_pitch"], r["metrics"]["pitch_salience"]) for r in rows]
     notes = []
-    for t, end, midi, strength in points:
+    for frame, (t, end, midi, strength) in zip(rows, points):
         quantized = int(round(midi))
-        if notes and quantized == notes[-1]["metrics"]["midi_note"] and abs(notes[-1]["end"] - (offset+t)) < .001:
+        if notes and notes[-1]["source"] == frame["source"] and quantized == notes[-1]["metrics"]["midi_note"] and abs(notes[-1]["end"] - (offset+t)) < .001:
             notes[-1]["end"] = offset+end
         else:
-            notes.append(mark("melody_note", offset+t, offset+end, source, note_name(quantized), {"midi_note": quantized}))
+            notes.append(mark("melody_note", offset+t, offset+end, frame["source"], note_name(quantized), {"midi_note": quantized}))
     notes = [note for note in notes if note["end"] - note["start"] >= .12]
     rows.extend(notes)
     groups = []
     for note in notes:
-        if not groups or note["start"] - groups[-1][-1]["end"] >= .35:
+        if not groups or note["source"] != groups[-1][-1]["source"] or note["start"] - groups[-1][-1]["end"] >= .35:
             groups.append([note])
         else:
             groups[-1].append(note)
     phrases, contours = [], []
     for index, group in enumerate(groups):
-        phrase = mark("melody_phrase", group[0]["start"], group[-1]["end"], source, f"乐句 {index+1}（候选）",
+        phrase = mark("melody_phrase", group[0]["start"], group[-1]["end"], group[0]["source"], f"乐句 {index+1}（候选）",
                       {"note_count": len(group), "phrase_span_semitones": max(n["metrics"]["midi_note"] for n in group)-min(n["metrics"]["midi_note"] for n in group)})
         phrase["fields"]["content"] = {"suggested": "按检测旋律中至少 0.35 秒的空隙分组，可能受分轨串音和漏检影响；不是已确认的音乐乐句边界。"}
         phrases.append(phrase)
@@ -112,7 +162,7 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
             distance, previous = min(candidates)
             if distance <= .75:
                 reference = phrases[previous]
-                motif = mark("melody_motif", phrase["start"], phrase["end"], source, "相似旋律动机（候选）",
+                motif = mark("melody_motif", phrase["start"], phrase["end"], phrase["source"], "相似旋律动机（候选）",
                              {"interval_distance_semitones": distance, "reference_start_s": reference["start"], "reference_end_s": reference["end"],
                               "transpose_semitones": group[0]["metrics"]["midi_note"]-groups[previous][0]["metrics"]["midi_note"]})
                 motif["relatedIDs"] = [reference["id"], phrase["id"]]
@@ -139,7 +189,7 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
             continue
         trend = np.polyval(np.polyfit(np.arange(len(cents)), cents, 1), np.arange(len(cents)))
         energy = np.abs(np.fft.rfft((cents-trend)*np.hanning(len(cents))))**2
-        frequencies = np.fft.rfftfreq(len(cents), step)
+        frequencies = np.fft.rfftfreq(len(cents), .05)
         band = (frequencies >= 4) & (frequencies <= 8)
         total = energy[(frequencies >= 2) & (frequencies <= 9)].sum()
         if total > 0 and energy[band].sum()/total > .6:
@@ -149,6 +199,6 @@ def analyze_melody(audio, offset, duration, vocal_stem=False):
         summary["fields"]["content"]["suggested"] += " 持续音内存在 4–8 Hz 音高调制线索，需试听区分颤音、乐器调制或提取误差。"
     rows.append(summary)
     for row in rows:
-        row["fields"]["audio_source"] = {"suggested": "vocals" if vocal_stem else "original"}
-    return {"marks": rows, "warnings": warnings,
-            "coverage": [{"source": "vocals" if vocal_stem else "original", "start": offset, "end": offset+actual_duration}]}
+        if row["source"].endswith("/ vocals") or row["source"].endswith("/ mix"):
+            row["fields"]["audio_source"] = {"suggested": "vocals" if row["source"].endswith("/ vocals") else "original"}
+    return {"marks": rows, "warnings": warnings, "coverage": coverage}

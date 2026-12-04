@@ -17,6 +17,7 @@ struct ReviewCard: View {
     @State private var endText = ""
 
     static let kindTitles: [String: String] = [
+        "melody_source": "固定旋律音源",
         "section": "段落", "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "key": "调性",
         "key_region": "局部调性", "modulation": "转调", "emotion": "情绪", "insight": "解读", "loudness": "响度",
         "event": "声部活动", "tempo": "局部速度", "rhythm_summary": "节奏概况", "repetition": "重复片段",
@@ -139,7 +140,7 @@ struct ReviewCard: View {
             Button("试听对应分轨") { studio.chooseStem(source); studio.audition(row.timeRange) }.controlSize(.small)
         }
         if let source = row.fields["audio_source"]?.value {
-            Button("试听分析音轨") { studio.chooseStem(source == "original" ? "原曲" : source); studio.audition(row.timeRange) }
+            Button("试听分析音轨 · " + (["original": "原曲", "vocals": "人声"][source] ?? source)) { studio.chooseStem(source == "original" ? "原曲" : source); studio.audition(row.timeRange) }
                 .controlSize(.small)
         }
     }
