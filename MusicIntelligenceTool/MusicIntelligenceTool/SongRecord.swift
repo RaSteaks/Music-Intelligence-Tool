@@ -24,6 +24,7 @@ struct Mark: Codable, Identifiable, Equatable {
     var analysisStale: Bool?
     var relatedIDs: [String]?
     var modelTags: [String]?
+    var inputSignature: String?
     var relation: ListeningRelation?
     var effectiveRelation: ListeningRelation? {
         guard analysisStale != true, fields["content"]?.suggestionAvailable == true,

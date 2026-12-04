@@ -5,6 +5,7 @@ check_dir="${MIT_CHECK_DIR:-$PWD/tmp/agent-handoff-checks}"
 mkdir -p "$check_dir"
 xcrun swiftc -parse-as-library -swift-version 5 \
   MusicIntelligenceTool/MusicIntelligenceTool/MusicalRelationships.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/MotifSearch.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/SongRecord.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/CloudRecord.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/WholeSongListening.swift \

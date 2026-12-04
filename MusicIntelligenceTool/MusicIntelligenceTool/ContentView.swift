@@ -284,6 +284,9 @@ struct ContentView: View {
                         Button("看看歌曲结构…") { prepareAnalysis([.structure], title: "看看歌曲结构", wholeTrack: true) }
                         Button("整理歌词…") { prepareAnalysis([.lyrics], title: "整理歌词", wholeTrack: true) }
                         Button("分析整首歌曲…") { prepareAnalysis(Studio.defaultJobs, title: "分析整首歌曲", wholeTrack: true) }
+                        Button("找相似乐句") {
+                            if let range = studio.analysisScope?.range { Task { await studio.findMotif(in: range) } }
+                        }
                         Menu("更多分析") {
                             ForEach(AnalysisJob.allCases.filter { $0 != .structure && $0 != .lyrics }) { job in
                                 Button(job.title + "…") { prepareAnalysis([job], title: job.title) }

@@ -222,6 +222,12 @@ extension SongRecord {
             row.analysisStale = true
             marks.append(row)
         }
+        let validNotes = Dictionary(uniqueKeysWithValues: (groups["melody_note"] ?? []).filter { $0.metrics["midi_note"] != nil }.map { ($0.id, $0) })
+        for index in marks.indices where marks[index].kind == "motif_hit" {
+            let ids = marks[index].relatedIDs ?? []
+            let notes = ids.compactMap { validNotes[$0] }
+            marks[index].analysisStale = notes.count != ids.count || marks[index].inputSignature != Self.motifSignature(notes)
+        }
     }
 
     private static func pitchClass(_ label: String) -> (Int, Substring)? {

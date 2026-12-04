@@ -38,6 +38,10 @@ struct MusicalDetailCard: View {
             ForEach(song.marks.filter { row.relatedIDs?.contains($0.id) == true }) { ref in
                 Button("试听 \(ref.label) · \(timeRangeText(ref.timeRange))") { studio.audition(ref.timeRange) }
             }
+        case "melody_phrase", "melody_note", "melody_motif", "repetition":
+            Button("找相似乐句") { Task { await studio.findMotif(in: studio.selection ?? row.timeRange) } }
+        case "motif_hit":
+            Button("把这个片段标为记忆点") { _ = studio.add("note", in: row.timeRange, label: "记忆点") }
         case "section":
             DisclosureGroup("听转折") {
                 let turns = song.marks.filter { $0.kind == "emotion_turn" && $0.overlaps(row.start..<row.end) }

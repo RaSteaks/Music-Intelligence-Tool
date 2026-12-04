@@ -47,7 +47,7 @@ struct CatalogCategory: Identifiable {
             (tab == "emotion" && row.kind == "emotion_turn") ||
             (tab == "chord" && ["key", "key_region", "modulation", "local_degree"].contains(row.kind)) ||
             (tab == "rhythm" && ["rhythm_summary", "tempo"].contains(row.kind)) ||
-            (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source"].contains(row.kind)) ||
+            (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source", "motif_hit"].contains(row.kind)) ||
             (tab == "event" && row.kind == "insight" && row.fields["category"]?.value == "event")
         }.sorted { $0.start < $1.start }
     }

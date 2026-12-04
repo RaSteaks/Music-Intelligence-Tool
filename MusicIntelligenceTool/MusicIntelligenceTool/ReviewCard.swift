@@ -18,7 +18,7 @@ struct ReviewCard: View {
 
     static let kindTitles: [String: String] = [
         "melody_source": "固定旋律音源", "local_degree": "局部和声级数", "word_music": "字词与音符",
-        "emotion_turn": "听感转折",
+        "motif_hit": "相似乐句", "emotion_turn": "听感转折",
         "section": "段落", "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "key": "调性",
         "key_region": "局部调性", "modulation": "转调", "emotion": "情绪", "insight": "解读", "loudness": "响度",
         "event": "声部活动", "tempo": "局部速度", "rhythm_summary": "节奏概况", "repetition": "重复片段",
@@ -139,7 +139,7 @@ struct ReviewCard: View {
                 }
             }
         }
-        if ["repetition", "melody_motif"].contains(row.kind), let start = row.metrics["reference_start_s"], let end = row.metrics["reference_end_s"] {
+        if ["repetition", "melody_motif", "motif_hit"].contains(row.kind), let start = row.metrics["reference_start_s"], let end = row.metrics["reference_end_s"] {
             Button("循环试听参考片段") { studio.audition(start...end) }.controlSize(.small)
         }
         if row.kind == "event", let source = row.fields["event_type"]?.value, song.stems[source] != nil {
@@ -329,7 +329,7 @@ struct ReviewCard: View {
             "duration_beats": ("持续拍数", "拍"),
             "before_start_s": ("前窗起点", "秒"), "before_end_s": ("前窗终点", "秒"), "delta_arousal": ("唤醒度变化", ""),
             "delta_valence": ("效价变化", ""), "delta_short_lufs": ("短时响度差", "LU"), "delta_onsets_per_s": ("起音密度差", "次/秒"),
-            "integrated_lufs": ("综合响度", "LUFS"), "short_lufs": ("短时响度", "LUFS"),
+            "matching_note_fraction": ("实际音符匹配比例", ""), "onset_phase_error": ("相对时值偏差", ""), "integrated_lufs": ("综合响度", "LUFS"), "short_lufs": ("短时响度", "LUFS"),
             "loudness_range_lu": ("响度范围", "LU"), "true_peak_dbtp": ("真峰值", "dBTP"),
             "sample_peak_dbfs": ("采样峰值", "dBFS"), "rms_dbfs": ("RMS", "dBFS"),
             "crest_db": ("峰均比", "dB"), "stereo_correlation": ("声道相关系数", ""),
