@@ -25,6 +25,7 @@ struct CatalogCategory: Identifiable {
         .init(id: "loudness", title: "响度", icon: "speaker.wave.2", group: .sound, job: .acoustics, detail: "查看所测区间的响度与动态"),
         .init(id: "chord", title: "和弦", icon: "pianokeys", group: .music, job: .harmony, detail: "核对调性、转调和和弦候选"),
         .init(id: "rhythm", title: "节奏与律动", icon: "metronome", group: .music, job: .rhythm, detail: "查看速度变化、拍号和律动线索"),
+        .init(id: "word_music", title: "字词与拍点", icon: "text.word.spacing", group: .music, job: .alignment, detail: "试听一个字的音符、拍位和时长"),
         .init(id: "repetition", title: "重复关系", icon: "repeat", group: .music, job: .repetition, detail: "找到相似片段并对照试听"),
         .init(id: "melody", title: "旋律与音域", icon: "music.note", group: .music, job: .melody, detail: "查看音符、乐句和检测到的音域"),
         .init(id: "insight", title: "解读", icon: "sparkles", group: .interpretation, job: nil, detail: "查看外部模型的结论与依据"),
@@ -42,7 +43,9 @@ struct CatalogCategory: Identifiable {
                 .sorted { $0.start < $1.start }
         }
         return song.marks.filter { row in
-            row.kind == tab || (tab == "chord" && ["key", "key_region", "modulation"].contains(row.kind)) ||
+            row.kind == tab ||
+            (tab == "emotion" && row.kind == "emotion_turn") ||
+            (tab == "chord" && ["key", "key_region", "modulation", "local_degree"].contains(row.kind)) ||
             (tab == "rhythm" && ["rhythm_summary", "tempo"].contains(row.kind)) ||
             (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source"].contains(row.kind)) ||
             (tab == "event" && row.kind == "insight" && row.fields["category"]?.value == "event")
@@ -254,7 +257,7 @@ struct CatalogSidebar: View {
                 }
                 .listStyle(.sidebar)
                 .accessibilityIdentifier("catalogRecords")
-                .onDeleteCommand(perform: shown.contains(where: { $0.id == studio.selected && ($0.kind != "section" || song.sections.count > 1) }) ? {
+                .onDeleteCommand(perform: shown.contains(where: { $0.id == studio.selected && ($0.kind != "section" || song.sections.count > 1) && (!SongRecord.musicalDetailKinds.contains($0.kind) || $0.analysisStale == true) }) ? {
                     if let id = studio.selected { studio.deleteMark(id) }
                 } : nil)
                 .onChange(of: studio.selected, initial: true) { _, id in
@@ -301,7 +304,7 @@ private struct RecordActions: View {
         Divider()
         Button(item.kind == "section" ? "删除分段" : "删除\(ReviewCard.kindTitles[item.kind] ?? "条目")",
                systemImage: "trash", role: .destructive) { studio.deleteMark(item.id) }
-            .disabled(item.kind == "section" && song.sections.count < 2)
+            .disabled((item.kind == "section" && song.sections.count < 2) || (SongRecord.musicalDetailKinds.contains(item.kind) && item.analysisStale != true))
     }
 }
 

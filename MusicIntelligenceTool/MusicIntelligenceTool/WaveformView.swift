@@ -14,7 +14,7 @@ struct CanvasLayout {
     static let titles: [String: String] = [
         "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "emotion": "情绪",
         "insight": "解读", "tempo": "速度", "repetition": "重复",
-        "event:silence": "停顿", "event:vocals": "人声", "event:drums": "鼓", "event:bass": "贝斯"
+        "emotion_turn": "听感转折", "event:silence": "停顿", "event:vocals": "人声", "event:drums": "鼓", "event:bass": "贝斯"
     ]
 
     /// Lanes never rise above this line, so the section band, cue handles and the gutter's track menu stay clear.
@@ -34,7 +34,7 @@ struct CanvasLayout {
         let picked = visible.contains("event") ? selected.flatMap { id in record.marks.first { $0.id == id } } : nil
         // A selected semantic event borrows the insight lane so its range is visible.
         let semanticEvent = picked?.kind == "insight" && picked?.fields["category"]?.value == "event" && visible.contains("event")
-        let ordinary = ["lyric", "word", "note", "chord", "emotion", "insight", "tempo", "repetition"].filter {
+        let ordinary = ["lyric", "word", "note", "chord", "emotion", "insight", "tempo", "repetition", "emotion_turn"].filter {
             visible.contains($0) || ($0 == "insight" && semanticEvent)
         }
         var events: [String] = []

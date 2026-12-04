@@ -102,6 +102,8 @@ def analyze_harmony(audio, offset, duration, record=None):
             row = mark("chord", offset + lo, offset + hi, "librosa Chroma / temporal decoding", label, metrics)
             if global_key:
                 tonic, mode, _, _ = global_key
+                row["fields"]["degree_key"] = {"suggested": NAMES[tonic] + (" minor" if mode else " major")}
+                row["metrics"].update(reference_start_s=offset, reference_end_s=offset+duration)
                 major = ["I", "♭II", "II", "♭III", "III", "IV", "♯IV", "V", "♭VI", "VI", "♭VII", "VII"]
                 minor = ["I", "♭II", "II", "III", "♯III", "IV", "♯IV", "V", "VI", "♯VI", "VII", "♯VII"]
                 degree = (minor if mode else major)[(root - tonic) % 12]
@@ -115,7 +117,7 @@ def analyze_harmony(audio, offset, duration, record=None):
         key_label = NAMES[root] + (" minor" if mode else " major")
         full = record is None or (offset == 0 and duration >= record.get("duration", duration))
         rows.append(mark("key" if full else "key_region", offset, offset + duration, "librosa key profile", key_label,
-                         {"profile_correlation": score, "profile_margin": margin}))
+                         {"profile_correlation": score, "profile_margin": margin, "aggregate_key": 1}))
     regions = [(max(offset, row["start"]), min(offset + duration, row["end"])) for row in saved if row["kind"] == "section"]
     regions = [(lo, hi) for lo, hi in regions if hi - lo >= 4]
     if len(regions) < 2:
@@ -128,7 +130,8 @@ def analyze_harmony(audio, offset, duration, record=None):
         if not estimate: previous_region = None; continue
         root, mode, score, margin = estimate
         label = NAMES[root] + (" minor" if mode else " major")
-        region = mark("key_region", lo, hi, "librosa key profile", label, {"profile_correlation": score, "profile_margin": margin})
+        region = mark("key_region", lo, hi, "librosa key profile", label,
+                      {"profile_correlation": score, "profile_margin": margin, "aggregate_key": 0})
         rows.append(region)
         if previous_region and abs(previous_region["end"] - lo) < .1 and previous_region["fields"]["label"]["suggested"] != label and min(previous_region["metrics"]["profile_margin"], margin) >= .08:
             change = mark("modulation", lo, hi, "regional key comparison", "调性变化候选", {"resolution_s": hi - lo})

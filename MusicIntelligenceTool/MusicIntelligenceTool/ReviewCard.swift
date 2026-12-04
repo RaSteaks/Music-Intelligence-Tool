@@ -17,7 +17,8 @@ struct ReviewCard: View {
     @State private var endText = ""
 
     static let kindTitles: [String: String] = [
-        "melody_source": "固定旋律音源",
+        "melody_source": "固定旋律音源", "local_degree": "局部和声级数", "word_music": "字词与音符",
+        "emotion_turn": "听感转折",
         "section": "段落", "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "key": "调性",
         "key_region": "局部调性", "modulation": "转调", "emotion": "情绪", "insight": "解读", "loudness": "响度",
         "event": "声部活动", "tempo": "局部速度", "rhythm_summary": "节奏概况", "repetition": "重复片段",
@@ -29,7 +30,9 @@ struct ReviewCard: View {
         if row.fields["audibleEvidence"] != nil {
             return ["label", "content", "interpretation", "audibleEvidence"].filter { row.fields[$0] != nil }
         }
-        return ["label", "mood", "content"] + ["degree", "meter", "groove"].filter { row.fields[$0] != nil }
+        let meaning = row.kind == "lyric" || (row.kind == "note" && row.label == "听感转折") || row.fields["lyric_meaning"] != nil
+        let contrast = (row.kind == "emotion_turn" && (row.fields["lyric_meaning"] != nil || row.fields["contrast"] != nil)) || (row.kind == "note" && row.label == "听感转折")
+        return ["label", "mood", "content"] + (meaning ? ["lyric_meaning"] : []) + (contrast ? ["contrast"] : []) + ["degree", "meter", "groove"].filter { row.fields[$0] != nil }
     }
     private func fieldTitle(_ key: String) -> String {
         switch key {
@@ -38,14 +41,16 @@ struct ReviewCard: View {
         case "content": row.fields["audibleEvidence"] != nil ? "直接观察" : "音乐内容"
         case "interpretation": "听感解读"
         case "audibleEvidence": "听觉依据"
-        case "degree": "和声级数候选"
+        case "degree": row.kind == "local_degree" ? "局部级数" : "整体参照级数"
+        case "lyric_meaning": "歌词表达"
+        case "contrast": "听到的词乐反差"
         case "meter": "拍号线索"
         case "groove": "律动线索"
         default: key
         }
     }
     private var editableTimes: Bool {
-        ["section", "lyric", "note", "insight", "event", "melody_note", "repetition"].contains(row.kind)
+        ["section", "lyric", "word", "key_region", "emotion_turn", "note", "insight", "event", "melody_note", "repetition"].contains(row.kind)
     }
     private var hasEmotionWindows: Bool {
         song.marks.contains { $0.kind == "emotion" && $0.metrics["valence"] != nil && $0.metrics["arousal"] != nil }
@@ -72,6 +77,7 @@ struct ReviewCard: View {
                 Button("查看所属段落", systemImage: "rectangle.split.3x1") { onSelect(section) }
                     .buttonStyle(.link).font(.caption)
             }
+            MusicalDetailCard(studio: studio, song: song, row: row, onSelect: onSelect).controlSize(.small)
             listening
             if row.analysisStale == true {
                 Label("参考输入或检测边界已变化，此候选待核对；人工确认值仍保留。", systemImage: "circle.dotted")
@@ -319,6 +325,10 @@ struct ReviewCard: View {
     static func metricText(_ key: String, value: Double) -> String {
         if key.hasPrefix("mean_") { return "区间均值 · " + metricText(String(key.dropFirst(5)), value: value) }
         let descriptions = [
+            "bar_beat": ("小节内拍位", "拍"), "beat_phase": ("拍内位置", "拍"),
+            "duration_beats": ("持续拍数", "拍"),
+            "before_start_s": ("前窗起点", "秒"), "before_end_s": ("前窗终点", "秒"), "delta_arousal": ("唤醒度变化", ""),
+            "delta_valence": ("效价变化", ""), "delta_short_lufs": ("短时响度差", "LU"), "delta_onsets_per_s": ("起音密度差", "次/秒"),
             "integrated_lufs": ("综合响度", "LUFS"), "short_lufs": ("短时响度", "LUFS"),
             "loudness_range_lu": ("响度范围", "LU"), "true_peak_dbtp": ("真峰值", "dBTP"),
             "sample_peak_dbfs": ("采样峰值", "dBFS"), "rms_dbfs": ("RMS", "dBFS"),

@@ -127,7 +127,8 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
                        confirmed_only: bool = False) -> dict[str, object]:
     """Query [start_s,end_s) in original audio seconds. Types: section, beat, downbeat, onset, acoustic,
     emotion, chord, key, key_region, modulation, lyric, word, note, insight, loudness, event,
-    rhythm_beat, tempo, rhythm_summary, repetition, pitch, melody_note, melody_summary, melody_phrase, melody_motif. Stale or rejected suggestions are
+    rhythm_beat, tempo, rhythm_summary, repetition, pitch, melody_note, melody_summary, melody_phrase, melody_motif,
+    local_degree, word_music, emotion_turn. Stale or rejected suggestions are
     excluded unless the field has a human confirmation. Hints are separate from confirmed values.
     A relation matches any of its occurrences and is returned once, with the actual occurrence ranges."""
     if not (math.isfinite(start_s) and math.isfinite(end_s) and 0 <= start_s < end_s):
@@ -137,7 +138,7 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
     for row in song["marks"]:
         if types is not None and row["kind"] not in types:
             continue
-        if "audibleEvidence" in row["fields"]:
+        if "audibleEvidence" in row["fields"] or row["kind"] in ("word_music", "local_degree", "emotion_turn"):
             stale_time = row.get("analysisStale") or (row["fields"].get("content", {}).get("origin") or {}).get("stale")
             if stale_time and not (row["startConfirmed"] and row["endConfirmed"]):
                 # A confirmed observation survives in the overview and full record.

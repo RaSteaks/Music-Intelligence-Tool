@@ -100,23 +100,34 @@ def lyrics(audio, start, duration):
 def align(audio, start, record, end):
     import whisperx
     rows = []
-    lines = []
-    for row in record["marks"]:
+    groups = {}
+    for row in sorted(record["marks"], key=lambda item: item["start"]):
         if row["kind"] != "lyric" or row["start"] < start or row["end"] > end:
             continue
         field = row["fields"].get("label", {})
-        text = field.get("confirmed", field.get("suggested", "")).strip()
-        if text:
-            lines.append({"start": row["start"]-start, "end": row["end"]-start, "text": text})
-    if not lines:
+        if row["fields"].get("vocal_state", {}).get("confirmed") in ("纯器乐", "有演唱但听不清"):
+            continue
+        text = field.get("confirmed", "" if field.get("rejected") or row.get("analysisStale") else field.get("suggested", "")).strip()
+        if not text:
+            continue
+        language = row["fields"].get("language", {}).get("confirmed") or os.getenv("MIT_LYRIC_LANGUAGE")
+        if not language:
+            language = "zh" if any("\u4e00" <= c <= "\u9fff" for c in text) else "en"
+        groups.setdefault(language, []).append((row["id"], {"start": row["start"]-start, "end": row["end"]-start, "text": text}))
+    if not groups:
         return {"marks": []}
-    text = "".join(x["text"] for x in lines)
-    language = os.getenv("MIT_LYRIC_LANGUAGE") or ("zh" if any("\u4e00" <= c <= "\u9fff" for c in text) else "en")
-    model, meta = whisperx.load_align_model(language_code=language, device="cpu")
-    result = whisperx.align(lines, model, meta, whisperx.load_audio(str(audio)), "cpu")
-    for word in result["word_segments"]:
-        if "start" in word and "end" in word:
-            rows.append(mark("word", start + word["start"], start + word["end"], "WhisperX", word["word"]))
+    samples = whisperx.load_audio(str(audio))
+    for language, lines in groups.items():
+        model, meta = whisperx.load_align_model(language_code=language, device="cpu")
+        result = whisperx.align([line for _, line in lines], model, meta, samples, "cpu")
+        for word in result["word_segments"]:
+            if "start" in word and "end" in word and word["end"] > word["start"]:
+                item = mark("word", start+word["start"], start+word["end"], "WhisperX", word["word"])
+                owners = [key for key, line in lines if line["start"] < word["end"] and word["start"] < line["end"]]
+                if len(owners) == 1:
+                    item["relatedIDs"] = owners
+                rows.append(item)
+    rows.sort(key=lambda row: row["start"])
     return {"marks": rows}
 
 

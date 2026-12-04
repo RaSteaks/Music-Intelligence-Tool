@@ -210,7 +210,7 @@ final class Studio {
                 record.cloudBatches?[index].message = "批次已中断；已完成片段保留，重新运行可复用有效缓存。"
             }
             record.reconcileCloudResults()
-            needsSave = record.sectionAnalyses == nil || record.status != previousStatus || record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus || record.marks != previousMarks
+            needsSave = record.schemaVersion < SongRecord.currentSchemaVersion || record.sectionAnalyses == nil || record.status != previousStatus || record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus || record.marks != previousMarks
         } else if path == Bundle.main.url(forResource: "Study", withExtension: "wav")?.standardizedFileURL.resolvingSymlinksInPath(),
                   let example = Bundle.main.url(forResource: "Study", withExtension: "json") {
             record.marks = try JSONDecoder().decode(SongRecord.self, from: Data(contentsOf: example)).marks
@@ -568,7 +568,7 @@ final class Studio {
         func inputMarks(_ record: SongRecord) -> [Mark] {
             let scope = bounds.lowerBound..<bounds.upperBound
             switch job {
-            case .alignment: return record.marks.filter { $0.kind == "lyric" }
+            case .alignment: return record.marks.filter { $0.kind == "lyric" && $0.start >= bounds.lowerBound && $0.end <= bounds.upperBound }
             case .melody: return record.marks.filter { $0.kind == "melody_source" && $0.overlaps(scope) }
             default: return []
             }

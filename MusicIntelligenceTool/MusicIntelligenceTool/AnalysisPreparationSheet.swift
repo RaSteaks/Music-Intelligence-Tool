@@ -50,11 +50,12 @@ struct AnalysisPreparationSheet: View {
     private var scope: AnalysisScope { wholeTrack ? AnalysisScope(source: .track, range: 0...request.duration) : request.context }
     private var hasSameSong: Bool { studio.song?.trackID == request.trackID }
     private var requiresText: Bool { request.jobs.contains(.alignment) && lyricsInScope.isEmpty }
-    private var lyricsInScope: [String] {
+    private var lyricsInScope: [Mark] {
         (studio.song?.marks ?? []).compactMap { row in
             guard row.kind == "lyric", row.start >= scope.range.lowerBound, row.end <= scope.range.upperBound else { return nil }
-            let field = row.fields["label"]
-            return (field?.confirmed ?? field?.suggested)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            guard row.musicEvidence != nil, row.fields["label"]?.value?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty != nil,
+                  !["纯器乐","有演唱但听不清"].contains(row.fields["vocal_state"]?.confirmed ?? "") else { return nil }
+            return row
         }
     }
     private var prerequisites: [AnalysisJob: [ModelFeature]] {
@@ -67,10 +68,11 @@ struct AnalysisPreparationSheet: View {
             case .emotion: features = [.emotion]
             case .melody: features = [.melody]
             case .alignment:
-                // Use the worker's language choice so an English lyric does not require Chinese weights.
-                let language = ProcessInfo.processInfo.environment["MIT_LYRIC_LANGUAGE"]?.nonEmpty
-                    ?? (lyricsInScope.joined().unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } ? "zh" : "en")
-                features = language == "zh" ? [.chinese] : language == "en" ? [.english] : []
+                let languages = Set(lyricsInScope.map { line in
+                    line.fields["language"]?.confirmed ?? ProcessInfo.processInfo.environment["MIT_LYRIC_LANGUAGE"]?.nonEmpty
+                        ?? (line.label.unicodeScalars.contains { (0x4e00...0x9fff).contains($0.value) } ? "zh" : "en")
+                })
+                features = [ModelFeature.chinese, .english].filter { languages.contains($0 == .chinese ? "zh" : "en") }
             }
             return (job, features)
         })

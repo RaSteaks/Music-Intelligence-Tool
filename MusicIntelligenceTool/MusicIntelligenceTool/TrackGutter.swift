@@ -11,7 +11,7 @@ struct TrackGutter: View {
     static let lanes = [("section","段落"),("beat","拍点"),("downbeat","小节第一拍"),("onset","起音"),
                         ("acoustic","声学能量"),("emotion","情绪走势"),("lyric","歌词"),("word","字词"),
                         ("chord","和弦"),("note","注释"),("event","声部活动与停顿"),("insight","选中解读范围"),
-                        ("tempo","局部速度"),("repetition","重复片段"),("pitch","旋律音高")]
+                        ("tempo","局部速度"),("repetition","重复片段"),("pitch","旋律音高"),("emotion_turn","听感转折")]
 
     private var hasBars: Bool {
         record.marks.lazy.filter { $0.kind == "downbeat" && $0.analysisStale != true }.prefix(2).count > 1

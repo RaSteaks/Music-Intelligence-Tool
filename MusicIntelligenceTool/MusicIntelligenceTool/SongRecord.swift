@@ -212,7 +212,8 @@ struct SectionAnalysis: Codable, Equatable {
 }
 
 struct SongRecord: Codable {
-    var schemaVersion = 1
+    static let currentSchemaVersion = 7
+    var schemaVersion = currentSchemaVersion
     var revision = 0
     var trackID: String
     var path: String
@@ -309,7 +310,18 @@ struct SongRecord: Codable {
     }
 
     mutating func invalidateWords(from start: Double, to end: Double) {
-        marks.removeAll { $0.kind == "word" && $0.start < end && $0.end > start }
+        let assigned = Set(marks.lazy.filter { $0.kind == "melody_note" }.compactMap { $0.fields["word_owner"]?.confirmed })
+        let lines = marks.filter { $0.kind == "lyric" }
+        let liveLines = Set(lines.map(\.id))
+        marks = marks.compactMap { word in
+            guard word.kind == "word", word.start < end, word.end > start else { return word }
+            // A language/text edit may yield the same token. Retain its identity for a manual
+            // note assignment until realignment, but remove words belonging to a deleted line.
+            guard assigned.contains(word.id), let owner = word.owningLyricID(in: lines), liveLines.contains(owner) else { return nil }
+            var pending = word
+            pending.analysisStale = true
+            return pending
+        }
         status[AnalysisJob.alignment.rawValue] = "待更新"
     }
 
@@ -317,7 +329,16 @@ struct SongRecord: Codable {
         let full = range.lowerBound == 0 && range.upperBound >= duration
         let keepSections = sections.contains(where: \.reviewed)
         // A late result only owns its module and interval. Reviewed fields retain their originals.
-        let existing = marks.filter { job.kinds.contains($0.kind) && $0.overlaps(range) }
+        let lyrics = job == .alignment ? marks.filter { $0.kind == "lyric" } : []
+        // WhisperX only processes complete lines. A selection can cut across a neighbouring lyric.
+        let partialLines = Set(lyrics.filter { $0.overlaps(range) && ($0.start < range.lowerBound || $0.end > range.upperBound) }.map(\.id))
+        let existing = marks.filter { row in
+            guard job.kinds.contains(row.kind), row.overlaps(range) else { return false }
+            if row.kind == "word", !partialLines.isEmpty, let owner = row.owningLyricID(in: lyrics) { return !partialLines.contains(owner) }
+            return true
+        }
+        let existingIDs = Set(existing.map(\.id))
+        let wordPredecessors = job == .alignment ? alignedWordPredecessors(for: result.marks, replacing: existing, lyrics: lyrics) : [:]
         let refreshable = [AnalysisJob.events, .rhythm, .harmony, .repetition, .melody, .emotion].contains(job)
         let oldRhythmBeats = marks.filter { $0.kind == "rhythm_beat" }.map(\.start)
         let previousActivity = job == .events ? melodyVocalActivity : []
@@ -330,13 +351,23 @@ struct SongRecord: Codable {
             if old.end > range.upperBound { var right = old; right.id = UUID().uuidString; right.start = range.upperBound; pieces.append(right) }
             return pieces
         }
-        marks.removeAll { job.kinds.contains($0.kind) && $0.overlaps(range) && !$0.reviewed
+        marks.removeAll { existingIDs.contains($0.id) && !$0.reviewed
             && !(keepSections && $0.kind == "section") && !(job == .harmony && !full && $0.kind == "key") }
         marks += remaining
         for item in result.marks where item.start >= range.lowerBound && item.start < range.upperBound {
             var row = item
-            if job == .emotion { row.describeMusic2EmoWindow() }
             row.end = min(row.end, range.upperBound)
+            if let prior = wordPredecessors[item.id] {
+                row.id = prior.id
+                if prior.reviewed {
+                    if prior.source != "user", let i = marks.firstIndex(where: { $0.id == prior.id }) {
+                        row.retainReview(from: prior)
+                        marks[i] = row
+                    }
+                } else { marks.append(row) }
+                continue
+            }
+            if job == .emotion { row.describeMusic2EmoWindow() }
             if job == .harmony && !full && row.kind == "key" { row.kind = "key_region" }
             if row.kind == "section" && (keepSections || !full) { continue }
             if let old = existing.first(where: { old in
@@ -498,12 +529,14 @@ struct SongRecord: Codable {
         let dir = root.appendingPathComponent(trackID)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var next = self
+        if next.schemaVersion < 7 { next.migrateLegacyKeyRegions() }
+        next.refreshMusicalDetails()
         next.reconcileCloudResults()
         // Rebuild after stale-result reconciliation, in the same atomic write
         // as the marks. Moving a boundary or deleting a finding updates its links.
         next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { ($0.id, next.analysis(for: $0)) })
         next.wholeSongAnalyses = next.listeningAnalyses()
-        next.schemaVersion = max(next.schemaVersion, 4)
+        next.schemaVersion = max(next.schemaVersion, Self.currentSchemaVersion)
         next.revision += 1
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
