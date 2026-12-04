@@ -24,6 +24,20 @@ struct Mark: Codable, Identifiable, Equatable {
     var analysisStale: Bool?
     var relatedIDs: [String]?
     var modelTags: [String]?
+    var relation: ListeningRelation?
+    var effectiveRelation: ListeningRelation? {
+        guard analysisStale != true, fields["content"]?.suggestionAvailable == true,
+              relation?.ranges.first == AnalysisRange(start: start, end: end) else { return nil }
+        return relation
+    }
+
+    /// Confirming the observation preserves its text, not stale model timing.
+    var effectiveListeningRanges: [AnalysisRange] {
+        if analysisStale == true || fields["content"]?.origin?.stale == true {
+            return startConfirmed && endConfirmed ? [AnalysisRange(start: start, end: end)] : []
+        }
+        return effectiveRelation?.ranges ?? [AnalysisRange(start: start, end: end)]
+    }
 
     var label: String {
         if let confirmed = fields["label"]?.confirmed { return confirmed }
@@ -204,6 +218,7 @@ struct SongRecord: Codable {
     var coverage: [String: [AnalysisCoverage]]?
     var completedRanges: [String: AnalysisRange]?
     var sectionAnalyses: [String: SectionAnalysis]?
+    var wholeSongAnalyses: [String: WholeSongAnalysis]?
 
     var sections: [Mark] { marks.filter { $0.kind == "section" }.sorted { $0.start < $1.start } }
 
@@ -480,6 +495,7 @@ struct SongRecord: Codable {
         // Rebuild after stale-result reconciliation, in the same atomic write
         // as the marks. Moving a boundary or deleting a finding updates its links.
         next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { ($0.id, next.analysis(for: $0)) })
+        next.wholeSongAnalyses = next.listeningAnalyses()
         next.schemaVersion = max(next.schemaVersion, 4)
         next.revision += 1
         let encoder = JSONEncoder()

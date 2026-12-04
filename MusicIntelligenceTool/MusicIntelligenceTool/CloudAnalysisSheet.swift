@@ -4,7 +4,9 @@ struct CloudAnalysisSheet: View {
     let studio: Studio
     @Environment(\.dismiss) private var dismiss
     @State private var task = CloudTaskKind.interpretation
-    @State private var batch = false
+    private enum Workflow { case wholeSong, selection, batch }
+    @State private var workflow = Workflow.selection
+    private var batch: Bool { workflow == .batch }
     @State private var compare = false
     @State private var secondConnectionID = ""
     @State private var connectionID = ""
@@ -54,9 +56,36 @@ struct CloudAnalysisSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("外部模型分析").font(.title2.bold())
+            Picker("分析方式", selection: $workflow) {
+                Text("选区与段落").tag(Workflow.selection)
+                Text("听整首原曲").tag(Workflow.wholeSong)
+                Text("整曲分段并汇总").tag(Workflow.batch)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("cloudWorkflow")
+
+            if workflow == .wholeSong {
+                WholeSongAnalysisPanel(studio: studio)
+            } else {
+                scopedForm
+            }
+        }.padding(20).frame(width: 650, height: 650)
+        .onAppear {
+            firstSectionID = studio.song?.sections.first?.id ?? ""
+            secondSectionID = studio.song?.sections.dropFirst().first?.id ?? ""
+            question = studio.row?.fields.keys.sorted().compactMap { studio.row?.fields[$0]?.hint }.joined(separator: "\n") ?? ""
+            selectDefault()
+            secondConnectionID = studio.externalModels.configuration.connections.first { $0.id != connectionID }?.id ?? ""
+        }
+        .onChange(of: task) { selectDefault() }
+        .onChange(of: sendAudio) { selectDefault() }
+        .onChange(of: workflow) { selectDefault() }
+    }
+
+    private var scopedForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
             Form {
                 Section {
-                    Toggle("整曲分段分析并汇总", isOn: $batch)
                     if !batch {
                         Toggle("同一输入使用两个模型对照", isOn: $compare)
                         Picker("任务", selection: $task) { ForEach(CloudTaskKind.allCases) { Text($0.title).tag($0) } }
@@ -151,24 +180,12 @@ struct CloudAnalysisSheet: View {
                 Button("开始分析") { startAnalysis() }.buttonStyle(.borderedProminent)
                     .disabled(connection == nil || studio.cloudRunning || (usesAudio && (connection?.audioAvailable != true || audioSources.isEmpty)) || (batch && summaryConnection == nil) || (compare && !batch && secondConnectionID.isEmpty))
             }
-        }.padding(20).frame(width: 650, height: 650)
-        .onAppear {
-            firstSectionID = studio.song?.sections.first?.id ?? ""
-            secondSectionID = studio.song?.sections.dropFirst().first?.id ?? ""
-            question = studio.row?.fields.keys.sorted().compactMap { studio.row?.fields[$0]?.hint }.joined(separator: "\n") ?? ""
-            selectDefault()
-            secondConnectionID = studio.externalModels.configuration.connections.first { $0.id != connectionID }?.id ?? ""
         }
-        .onChange(of: task) { selectDefault() }
-        .onChange(of: sendAudio) { selectDefault() }
-        .onChange(of: batch) { selectDefault() }
     }
 
     private func connectionPicker(_ title: String, selection: Binding<String>) -> some View {
-        Picker(title, selection: selection) {
-            Text("请选择连接").tag("")
-            ForEach(studio.externalModels.configuration.connections) { Text($0.name + " · " + $0.model).tag($0.id) }
-        }
+        CloudConnectionPicker(title: title, connections: studio.externalModels.configuration.connections,
+                              selection: selection)
     }
 
     private func sectionPicker(_ title: String, selection: Binding<String>) -> some View {
@@ -212,5 +229,18 @@ struct CloudAnalysisSheet: View {
             }
             if studio.cloudRunning { dismiss() } else { error = studio.notice }
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct CloudConnectionPicker: View {
+    let title: String
+    let connections: [ModelConnection]
+    @Binding var selection: String
+
+    var body: some View {
+        Picker(title, selection: $selection) {
+            Text("请选择连接").tag("")
+            ForEach(connections) { Text($0.name + " · " + $0.model).tag($0.id) }
+        }
     }
 }

@@ -1,11 +1,67 @@
 """Bundled, isolated HTTP fixture for app tests; never contacts a model provider."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import io
 import json
 from pathlib import Path
+import struct
 import sys
 import time
+import wave
 
 root = Path(sys.argv[1])
+
+if "--listening-audio" in sys.argv:
+    # Each second of each track has a distinct value, including on either side
+    # of overlapping windows. Use the same format as the uploader to avoid SRC.
+    for name, sign in [("original", 1), ("vocals", -1)]:
+        with wave.open(str(root / f"{name}.wav"), "wb") as audio:
+            audio.setparams((2, 2, 24000, 0, "NONE", "not compressed"))
+            for second in range(8):
+                audio.writeframes(struct.pack("<hh", *([sign * (second + 1) * 1000] * 2)) * 24000)
+
+
+def listening_answer(context, parts, path):
+    stage = context["listeningStage"]
+    target = context.get("targetRange") or context["range"]
+    reference = next(iter(context.get("audioReferences") or []), None)
+    entry = {"stage": stage, "target": target}
+    if reference:
+        payload = next(part["input_audio"]["data"] for part in parts if part["type"] == "input_audio")
+        with wave.open(io.BytesIO(base64.b64decode(payload, validate=True))) as audio:
+            entry.update(source=reference["source"], audio=reference["range"],
+                         duration=audio.getnframes() / audio.getframerate())
+            # Short verification clips may contain no half-second marker.
+            probe_frame = audio.getnframes() // 3
+            audio.setpos(probe_frame)
+            entry["probeTime"] = probe_frame / audio.getframerate()
+            entry["probeValue"] = struct.unpack_from("<h", audio.readframes(1))[0]
+            samples = []
+            for second in range(8):
+                offset = second + 0.5 - reference["range"]["start"]
+                if 0 <= offset < entry["duration"]:
+                    audio.setpos(round(offset * audio.getframerate()))
+                    samples.append(struct.unpack_from("<h", audio.readframes(1))[0])
+            entry["samples"] = samples
+    with (root / "listening.jsonl").open("a") as log:
+        log.write(json.dumps(entry) + "\n")
+    evidence = [reference["id"]] if reference else [row["id"] for row in context["items"] if row["kind"] == "insight"]
+    start = target["start"]
+    finding = {"category": "event", "label": "测试听辨", "start": start, "end": min(target["end"], start + .2),
+               "content": "这里有新的声音", "interpretation": "一次变化", "audibleEvidence": "测试音轨在此处有信号",
+               "uncertainty": "", "verdict": "", "relation": None, "evidenceIDs": evidence}
+    questions = []
+    if stage == "original" and "/empty/" not in path:
+        questions.append({"question": "是否有人声？", "range": {"start": start, "end": min(start + .4, target["end"])},
+                          "source": "vocals", "conflicting": start > 0})
+    if stage == "verification":
+        finding["verdict"] = "supported"
+    if stage == "synthesis":
+        finding.update(category="summary", end=target["end"])
+    findings = [] if "/empty/" in path or not evidence else [finding]
+    if findings and stage == "original" and target == {"start": 0, "end": context["trackDuration"]}:
+        findings.append({**finding, "category": "summary", "end": target["end"], "label": "整曲概览"})
+    return {"findings": findings, "listeningQuestions": questions}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -57,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         has_audio = any(part["type"] == "input_audio" for part in parts)
         references = context.get("audioReferences") or [{"id": "audio"}]
-        evidence = [references[0]["id"]] if has_audio else [context["items"][0]["id"]]
+        evidence = [references[0]["id"]] if has_audio else [row["id"] for row in context["items"][:1]]
         if "/invalid/" in self.path:
             evidence = ["invented-id"]
         result = {"findings": [{"category": "summary", "start": context["range"]["start"],
@@ -71,6 +127,11 @@ class Handler(BaseHTTPRequestHandler):
                     ("emotion", "段尾唤醒度上升，听感从舒缓转向活跃。"),
                 )
             ]
+        if context.get("listeningStage"):
+            result = listening_answer(context, parts, self.path)
+            if "/stem-fails/" in self.path and context["listeningStage"] == "verification":
+                self.reply(503, {"error": {"message": "stem fixture failure"}})
+                return
         usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "cost": 0.001}
         if responses:
             self.reply(200, {"status": "completed", "model": body["model"] + "-v1", "provider": "fixture",

@@ -717,20 +717,132 @@ final class Studio {
                         }
                     }
                 } catch {
-                    do {
-                        try updateCloudRecord { record in
-                            if let index = record.cloudBatches?.firstIndex(where: { $0.id == batch.id }) {
-                                let ids = Set(record.cloudBatches?[index].runIDs ?? [])
-                                let success = record.cloudRuns?.contains { ids.contains($0.id) && ["完成", "无可靠结果"].contains($0.status) } == true
-                                record.cloudBatches?[index].status = Task.isCancelled ? "已取消" : success ? "部分完成" : "失败"
-                                record.cloudBatches?[index].message = "已停止后续请求，保留已完成片段；重新运行可复用有效缓存。" + error.localizedDescription
-                            }
-                        }
-                    } catch { notice = "批次状态保存失败：" + error.localizedDescription; return }
+                    do { try finishInterruptedBatch(batch.id, error: error) }
+                    catch { notice = "批次状态保存失败：" + error.localizedDescription; return }
                     if !Task.isCancelled { notice = error.localizedDescription }
                 }
             }
         } catch { notice = error.localizedDescription }
+    }
+
+    func startWholeSong(connectionID: String, summaryConnectionID: String?, plan: WholeSongPlan, force: Bool = false) {
+        guard !cloudRunning, let snapshot = song,
+              let connection = externalModels.configuration.connections.first(where: { $0.id == connectionID }) else { return }
+        do {
+            let currentPlan = try WholeSongPlan.make(song: snapshot, connection: connection,
+                                                     allowedStems: plan.allowedStems, maximumRequests: plan.maximumRequests)
+            guard currentPlan.trackID == plan.trackID, currentPlan.sourceStamp == plan.sourceStamp else {
+                throw WholeSongPlan.sourceChanged
+            }
+            guard currentPlan == plan, connection.audioAvailable else {
+                throw CloudError.configuration("请重新预览整曲音频范围，并检查所选连接的音频输入能力。")
+            }
+            // A path can now contain a different recording. The saved timeline and
+            // even the current player can still describe the previously opened file.
+            let actualDuration = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: snapshot.path)).duration
+            guard abs(actualDuration - snapshot.duration) <= 0.05 else {
+                throw CloudError.configuration(String(format: "原曲文件时长 %.2f 秒与已存记录 %.2f 秒不符。请恢复原录音后重试，或将新版音频以新文件名打开以建立独立记录。", actualDuration, snapshot.duration))
+            }
+            let key = try externalModels.key(for: connection)
+            // Bind the two reviewed destinations before starting. A short song never
+            // needs a summary credential, even when the configured text service is offline.
+            var summary: (ModelConnection, String)?
+            if plan.requiresSummary {
+                guard let text = externalModels.configuration.connections.first(where: { $0.id == (summaryConnectionID ?? connectionID) }) else {
+                    throw CloudError.configuration("请选择长歌汇总连接。")
+                }
+                try text.validate()
+                summary = (text, try externalModels.key(for: text))
+            }
+            var batch = CloudBatch(ranges: plan.windows.map(\.target), audioSources: [.original], maximumRequests: plan.requestCount)
+            batch.mode = "wholeSong"
+            batch.allowedStems = plan.allowedStems
+            try updateCloudRecord { record in
+                if record.cloudBatches == nil { record.cloudBatches = [] }
+                record.cloudBatches?.append(batch)
+            }
+            cloudProgress = "准备听整首原曲…"
+            cloudTask = Task {
+                defer { cloudTask = nil; cloudProgress = nil }
+                do {
+                    try await performWholeSong(snapshot: snapshot, connection: connection, key: key,
+                                               summary: summary, plan: plan, batchID: batch.id, force: force)
+                } catch {
+                    do { try finishInterruptedBatch(batch.id, error: error) }
+                    catch { notice = "批次状态保存失败：" + error.localizedDescription; return }
+                    if !Task.isCancelled { notice = error.localizedDescription }
+                }
+            }
+        } catch { notice = error.localizedDescription }
+    }
+
+    private func performWholeSong(snapshot: SongRecord, connection: ModelConnection, key: String,
+                                  summary: (ModelConnection, String)?, plan: WholeSongPlan, batchID: String, force: Bool) async throws {
+        var runs: [String] = []
+        for (index, window) in plan.windows.enumerated() {
+            try Task.checkCancellation()
+            let options = CloudTaskOptions(audioSources: [.original], listeningStage: .original, targetRange: window.target)
+            let id = try await performCloud(snapshot: snapshot, connection: connection, key: key, task: .audio,
+                                            range: window.audio, options: options, force: force, batchID: batchID, expectedSourceStamp: plan.sourceStamp,
+                                            progressPrefix: "原曲 \(index + 1)/\(plan.windows.count) · ")
+            runs.append(id)
+        }
+        guard let current = song, current.hasCurrentCloudRuns(runs) else {
+            throw CloudError.configuration("原曲输入已变化，请重新预览。已保存此前的分析。")
+        }
+        // The preview authorizes one stem request for the entire song. The model
+        // may suggest other questions; their original runs keep them for review.
+        let allowed = Set(plan.allowedStems).intersection(current.availableListeningStems)
+        let parents = Set(runs)
+        let questions = (current.cloudRuns ?? []).filter { parents.contains($0.id) }.flatMap { run in
+            (run.listeningQuestions ?? []).filter { allowed.contains($0.source) }
+                .map { (runID: run.id, question: $0) }
+        }
+        if let choice = questions.min(by: { left, right in
+            if left.question.conflicting != right.question.conflicting { return left.question.conflicting }
+            return left.question.range.start < right.question.range.start
+        }) {
+            let question = choice.question
+            // The context builder clips the originating findings to the question
+            // interval, including later occurrences of a cross-section relation.
+            let ids = current.listeningFindingIDs(from: [choice.runID])
+            let options = CloudTaskOptions(question: question.question, audioSources: [question.source], inputInsightIDs: ids,
+                                           compactContext: true, listeningStage: .verification, targetRange: question.range,
+                                           inputRunIDs: [choice.runID])
+            let id = try await performCloud(snapshot: current, connection: connection, key: key, task: .question,
+                                            range: question.range, options: options, force: force, batchID: batchID, expectedSourceStamp: plan.sourceStamp,
+                                            progressPrefix: "补听\(question.source.title) · ")
+            runs.append(id)
+        }
+        try Task.checkCancellation()
+        guard let final = song, final.hasCurrentCloudRuns(runs), var summaryID = runs.first else {
+            throw CloudError.configuration("听析依据已变化，已保留前序结果，请重新预览。")
+        }
+        if let (text, textKey) = summary {
+            let ids = final.listeningFindingIDs(from: Set(runs))
+            let options = CloudTaskOptions(inputInsightIDs: ids, compactContext: true, listeningStage: .synthesis, inputRunIDs: runs)
+            summaryID = try await performCloud(snapshot: final, connection: text, key: textKey, task: .overview,
+                                               range: AnalysisRange(start: 0, end: final.duration), options: options, force: force,
+                                               batchID: batchID, expectedSourceStamp: plan.sourceStamp, progressPrefix: "整曲汇总 · ")
+        }
+        try Task.checkCancellation()
+        try updateCloudRecord { record in
+            guard let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) else { return }
+            let status = record.hasCurrentCloudRuns(runs + [summaryID]) ? "完成" : "待更新"
+            record.cloudBatches?[index].summaryRunID = summaryID
+            record.cloudBatches?[index].status = status
+        }
+    }
+
+    private func finishInterruptedBatch(_ batchID: String, error: Error) throws {
+        try updateCloudRecord { record in
+            guard let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) else { return }
+            let ids = Set(record.cloudBatches?[index].runIDs ?? [])
+            let hasResults = record.cloudRuns?.contains { ids.contains($0.id) && $0.hasCurrentResult } == true
+            let status = hasResults ? "部分完成" : "失败"
+            record.cloudBatches?[index].status = Task.isCancelled ? "已取消" : status
+            record.cloudBatches?[index].message = "已停止后续请求，保留已完成片段；重新运行可复用有效缓存。" + error.localizedDescription
+        }
     }
 
     func compareModels(connectionIDs: [String], task: CloudTaskKind, range: AnalysisRange, options: CloudTaskOptions, force: Bool = false) {
@@ -788,7 +900,7 @@ final class Studio {
 
     private func performCloud(snapshot: SongRecord, connection: ModelConnection, key: String, task: CloudTaskKind,
                               range: AnalysisRange, options: CloudTaskOptions, force: Bool,
-                              batchID: String? = nil, progressPrefix: String = "") async throws -> String {
+                              batchID: String? = nil, expectedSourceStamp: SourceFileStamp? = nil, progressPrefix: String = "") async throws -> String {
         var runID: String?
         var submitted = false
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MIT-cloud-" + UUID().uuidString)
@@ -802,7 +914,7 @@ final class Studio {
             var run = CloudRun(task: task, provider: connection.provider.rawValue, model: connection.model,
                                range: range, inputRevision: snapshot.revision, inputFingerprint: fingerprint)
             run.context = context; run.options = options; run.batchID = batchID
-            run.promptVersion = "music-insights-v3"
+            run.promptVersion = options.listeningStage == nil ? "music-insights-v3" : "whole-song-listening-v1"
             run.endpointHost = try connection.endpoint(connection.apiStyle.path).host
             runID = run.id
             try updateCloudRecord { record in
@@ -822,10 +934,13 @@ final class Studio {
                 if reference.source == .original { path = snapshot.path }
                 else if let stem = snapshot.stems[reference.source.rawValue] { path = stem }
                 else { throw CloudError.configuration("缺少\(reference.source.title)，请先运行分轨分析。") }
-                let audio = try await CloudAudio.prepare(source: URL(fileURLWithPath: path), range: range, directory: directory)
+                let audio = try await CloudAudio.prepare(source: URL(fileURLWithPath: path), range: reference.range, directory: directory)
                 attachments.append(CloudAudioAttachment(reference: reference, data: audio))
             }
             try Task.checkCancellation()
+            if let expectedSourceStamp, try snapshot.sourceFileStamp() != expectedSourceStamp {
+                throw CloudError.configuration("预览后的原曲文件已变化，已停止后续请求。请重新核对音源。")
+            }
             if let batchID, let current = song, let batch = current.cloudBatches?.first(where: { $0.id == batchID }), batch.mode != "models" {
                 // Cutting audio can suspend the task while the user edits a
                 // previously completed segment. Check again before sending.

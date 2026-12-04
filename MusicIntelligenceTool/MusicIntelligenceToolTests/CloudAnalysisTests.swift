@@ -13,13 +13,13 @@ private final class CloudFixture {
     let process = Process()
     var baseURL = ""
 
-    init() async throws {
+    init(listeningAudio: Bool = false) async throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         // Bundle the stdlib-only fixture so the tested app need not read the
         // developer's Desktop checkout or acquire an unrelated TCC permission.
         let script = try #require(Bundle(for: CloudFixture.self).url(forResource: "cloud_fixture_server", withExtension: "py"))
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        process.arguments = [script.path, root.path]
+        process.arguments = [script.path, root.path] + (listeningAudio ? ["--listening-audio"] : [])
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -48,6 +48,14 @@ private final class CloudFixture {
         let file = root.appendingPathComponent("private-song.wav")
         try CloudAudio.testWAV(seconds: seconds).write(to: file)
         return SongRecord(url: file, duration: Double(seconds))
+    }
+
+    @MainActor func openListeningSong(in studio: Studio) throws {
+        let file = root.appendingPathComponent("original.wav")
+        var record = SongRecord(url: file, duration: 8)
+        record.stems["vocals"] = root.appendingPathComponent("vocals.wav").path
+        try record.save(in: studio.root)
+        try studio.open(file)
     }
 }
 
@@ -387,6 +395,201 @@ struct CloudAnalysisTests {
         #expect(requestCount(fixture) == before + 2 && comparison.summaryRunID == nil)
         let inputs = studio.song?.cloudRuns?.filter { comparison.runIDs.contains($0.id) }.map(\.inputFingerprint) ?? []
         #expect(inputs.count == 2 && Set(inputs).count == 1)
+    }
+
+    @Test func wholeSongListeningTransmitsFullAudioAndPublishesCoverage() async throws {
+        struct Upload: Decodable {
+            let stage: String
+            let target: AnalysisRange
+            let audio: AnalysisRange?
+            let duration: Double?
+            let probeTime: Double?
+            let probeValue: Int?
+            let samples: [Int]?
+            let source: String?
+        }
+        let fixture = try await CloudFixture(listeningAudio: true)
+        defer { fixture.stop() }
+        let studio = Studio(root: fixture.root.appendingPathComponent("library"), credentials: TestCredentials())
+        try fixture.openListeningSong(in: studio)
+        let whole = AnalysisRange(start: 0, end: 8)
+        for style in CloudAPIStyle.allCases {
+            let split = style == .responses
+            var connection = fixture.connection(path: "/listening/v1", style: style)
+            connection.maxAudioSeconds = split ? 4 : 10
+            try studio.externalModels.save(connection, newKey: "fixture-key")
+            try studio.externalModels.recordVerification(connection, task: .audio)
+            let song = try #require(studio.song)
+            let allowed: [CloudAudioSource] = split ? [.vocals] : []
+            let plan = try WholeSongPlan.make(song: song, connection: connection, allowedStems: allowed, maximumRequests: 12)
+            let before = requestCount(fixture)
+            studio.startWholeSong(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
+            try await waitForCloud(studio)
+            let batch = try #require(studio.song?.cloudBatches?.last)
+            try #require(batch.status == "完成", "Whole-song analysis ended with \(batch.status): \(batch.message ?? "")")
+            let analysis = try #require(studio.song?.wholeSongAnalyses?[batch.id])
+            #expect(analysis.heardRanges == [whole] && analysis.missingRanges.isEmpty && !analysis.findingIDs.isEmpty)
+            #expect(!analysis.overviewIDs.isEmpty)
+            let disk = try #require(Studio.savedRecord(in: studio.root, trackID: song.trackID))
+            #expect(disk.revision == studio.song?.revision && disk.wholeSongAnalyses?[batch.id]?.overviewIDs == analysis.overviewIDs)
+            let log = try String(contentsOf: fixture.root.appendingPathComponent("listening.jsonl"), encoding: .utf8)
+            let uploads = try log.split(separator: "\n").dropFirst(before).map {
+                try JSONDecoder().decode(Upload.self, from: Data($0.utf8))
+            }
+            #expect(uploads.count == plan.requestCount)
+            let originals = uploads.filter { $0.stage == "original" }
+            #expect(originals.map(\.target) == plan.windows.map(\.target))
+            #expect(originals.first?.target.start == 0 && originals.last?.target.end == 8)
+            #expect(originals.count == (split ? plan.windows.count : 1))
+            for (left, right) in zip(originals, originals.dropFirst()) {
+                #expect(left.target.end == right.target.start)
+                #expect(try #require(left.audio).end > #require(right.audio).start)
+            }
+            #expect(uploads.filter { $0.stage == "verification" }.count == (split ? 1 : 0))
+            #expect(uploads.filter { $0.stage == "synthesis" }.count == (split ? 1 : 0))
+            for upload in uploads where upload.stage != "synthesis" {
+                let sent = try #require(upload.audio)
+                let duration = try #require(upload.duration)
+                #expect(abs(duration - sent.duration) < 0.001)
+                let sign = upload.source == "vocals" ? -1 : 1
+                let probe = try #require(upload.probeTime)
+                #expect(upload.probeValue == sign * (1 + Int(sent.start + probe)) * 1000)
+                let seconds = (0..<8).filter { sent.interval.contains(Double($0) + 0.5) }
+                #expect(upload.samples == seconds.map { sign * ($0 + 1) * 1000 })
+            }
+            let sent = requestCount(fixture)
+            studio.startWholeSong(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
+            try await waitForCloud(studio)
+            #expect(requestCount(fixture) == sent && studio.song?.cloudBatches?.last?.submittedRequests == 0)
+        }
+    }
+
+    @Test func wholeSongListeningPreservesSuccessfulEmptyAndPartialResults() async throws {
+        let fixture = try await CloudFixture(listeningAudio: true)
+        defer { fixture.stop() }
+        let studio = Studio(root: fixture.root.appendingPathComponent("library"), credentials: TestCredentials())
+        try fixture.openListeningSong(in: studio)
+        let whole = AnalysisRange(start: 0, end: 8)
+        for path in ["/empty/v1", "/stem-fails/v1", "/stem-removed/v1"] {
+            let removedStem = path == "/stem-removed/v1"
+            var connection = fixture.connection(path: path)
+            if removedStem { connection.maxAudioSeconds = 4 }
+            try studio.externalModels.save(connection, newKey: "fixture-key")
+            try studio.externalModels.recordVerification(connection, task: .audio)
+            let song = try #require(studio.song)
+            let plan = try WholeSongPlan.make(song: song, connection: connection, allowedStems: [.vocals], maximumRequests: 12)
+            let before = requestCount(fixture)
+            studio.startWholeSong(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
+            if removedStem { try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("vocals.wav")) }
+            try await waitForCloud(studio)
+            let batch = try #require(studio.song?.cloudBatches?.last)
+            let analysis = try #require(studio.song?.wholeSongAnalyses?[batch.id])
+            #expect(analysis.heardRanges == [whole] && analysis.missingRanges.isEmpty)
+            if path == "/empty/v1" {
+                #expect(analysis.findingRanges.isEmpty && analysis.findingIDs.isEmpty)
+                #expect(requestCount(fixture) == before + 1)
+            } else if removedStem {
+                #expect(batch.status == "完成" && !analysis.overviewIDs.isEmpty && !analysis.questions.isEmpty)
+                #expect(analysis.questions.allSatisfy { $0.verificationRunID == nil })
+                #expect(requestCount(fixture) == before + plan.windows.count + 1)
+            } else {
+                #expect(!analysis.findingIDs.isEmpty && !analysis.questions.isEmpty)
+                #expect(batch.status == "部分完成" && requestCount(fixture) == before + 2)
+            }
+        }
+    }
+
+    @Test func interruptedWholeSongKeepsOnlyCompletedAudioAndResumes() async throws {
+        let fixture = try await CloudFixture(listeningAudio: true)
+        defer { fixture.stop() }
+        let studio = Studio(root: fixture.root.appendingPathComponent("library"), credentials: TestCredentials())
+        try fixture.openListeningSong(in: studio)
+        for path in ["/fail-once/v1", "/slow/v1"] {
+            var connection = fixture.connection(path: path)
+            connection.maxAudioSeconds = 4
+            try studio.externalModels.save(connection, newKey: "fixture-key")
+            try studio.externalModels.recordVerification(connection, task: .audio)
+            let song = try #require(studio.song)
+            let plan = try WholeSongPlan.make(song: song, connection: connection, allowedStems: [], maximumRequests: 12)
+            let before = requestCount(fixture)
+            studio.startWholeSong(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
+            if path == "/slow/v1" {
+                for _ in 0..<100 where requestCount(fixture) == before { try await Task.sleep(for: .milliseconds(20)) }
+                try #require(requestCount(fixture) == before + 1)
+                studio.cancelCloud()
+            }
+            try await waitForCloud(studio)
+            let batch = try #require(studio.song?.cloudBatches?.last)
+            let partial = try #require(studio.song?.wholeSongAnalyses?[batch.id])
+            let first = try #require(plan.windows.first)
+            if path == "/slow/v1" {
+                #expect(batch.status == "已取消" && partial.heardRanges.isEmpty && partial.missingRanges == [AnalysisRange(start: 0, end: 8)])
+            } else {
+                #expect(batch.status == "部分完成" && partial.heardRanges == [first.target] && partial.uploadedAudioRanges == [first.audio])
+                #expect(partial.missingRanges == [AnalysisRange(start: first.target.end, end: 8)] && partial.overviewIDs.isEmpty)
+                studio.startWholeSong(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
+                try await waitForCloud(studio)
+                let resumed = try #require(studio.song?.cloudBatches?.last)
+                #expect(resumed.status == "完成" && resumed.submittedRequests == plan.requestCount - 1)
+                #expect(studio.song?.wholeSongAnalyses?[resumed.id]?.missingRanges.isEmpty == true)
+            }
+        }
+    }
+
+    @Test func wholeSongDetectsReplacedSourceWithoutChangingSavedTimeline() async throws {
+        let fixture = try await CloudFixture()
+        defer { fixture.stop() }
+        let library = fixture.root.appendingPathComponent("library")
+        let keys = TestCredentials()
+        let initial = Studio(root: library, credentials: keys)
+        let original = try fixture.song(seconds: 2)
+        let file = URL(fileURLWithPath: original.path)
+        try initial.open(file)
+        initial.edit { $0.marks.append(.manual("note", from: 1, to: 1.5, label: "保留旧录音的标注")) }
+        let connection = fixture.connection()
+        try initial.externalModels.save(connection, newKey: "fixture-key")
+        try initial.externalModels.recordVerification(connection, task: .audio)
+        let studio = Studio(root: library, credentials: keys)
+        let recordFile = library.appendingPathComponent(original.trackID).appendingPathComponent("analysis.json")
+        for seconds in [4, 1] {
+            try CloudAudio.testWAV(seconds: seconds).write(to: file, options: .atomic)
+            // First reopen an annotated path, then replace its contents again
+            // while it is still open; both must re-probe the actual source.
+            try studio.open(file)
+            let saved = try Data(contentsOf: recordFile)
+            let song = try #require(studio.song)
+            let plan = try WholeSongPlan.make(song: song, connection: connection, allowedStems: [], maximumRequests: 1)
+            studio.startWholeSong(connectionID: connection.id, summaryConnectionID: nil, plan: plan)
+            #expect(!studio.cloudRunning && requestCount(fixture) == 0)
+            let message = try #require(studio.notice)
+            #expect(message.contains("时长") && message.contains("新文件名"))
+            #expect(studio.song?.duration == 2 && studio.song?.cloudBatches == nil)
+            #expect(try Data(contentsOf: recordFile) == saved)
+        }
+        // An equal-duration, equal-size recording cannot take the place of the previewed file.
+        try CloudAudio.testWAV(seconds: 2).write(to: file, options: .atomic)
+        let preview = try WholeSongPlan.make(song: original, connection: connection, allowedStems: [], maximumRequests: 1)
+        let originalDate = try #require(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        var replacement = CloudAudio.testWAV(seconds: 2)
+        replacement[100] ^= 0x7f
+        try replacement.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: file.path)
+        studio.startWholeSong(connectionID: connection.id, summaryConnectionID: nil, plan: preview)
+        #expect(!studio.cloudRunning && requestCount(fixture) == 0 && studio.song?.cloudBatches == nil)
+        #expect(studio.notice?.contains("预览后的原曲文件已变化") == true)
+
+        // Also stop a change after preflight before serving a cache hit or sending audio.
+        let plan = try WholeSongPlan.make(song: original, connection: connection, allowedStems: [], maximumRequests: 1)
+        studio.startWholeSong(connectionID: connection.id, summaryConnectionID: nil, plan: plan)
+        try await waitForCloud(studio)
+        try #require(requestCount(fixture) == 1 && studio.song?.cloudBatches?.last?.status == "完成")
+        studio.startWholeSong(connectionID: connection.id, summaryConnectionID: nil, plan: plan)
+        try CloudAudio.testWAV(seconds: 4).write(to: file, options: .atomic)
+        try await waitForCloud(studio)
+        let interrupted = try #require(studio.song?.cloudBatches?.last)
+        #expect(interrupted.status == "失败" && interrupted.submittedRequests == 0 && requestCount(fixture) == 1)
+        #expect(studio.song?.wholeSongAnalyses?[interrupted.id]?.heardRanges.isEmpty == true)
+        #expect(studio.song?.marks.contains(where: { $0.label == "保留旧录音的标注" }) == true)
     }
 
     private func requestCount(_ fixture: CloudFixture) -> Int {

@@ -23,6 +23,29 @@ struct AnalysisRange: Codable, Equatable, Sendable {
     func contains(_ row: Mark) -> Bool {
         row.start >= start && row.end <= end && row.overlaps(interval)
     }
+
+    /// Gaps inside this interval, given sorted, disjoint covered ranges.
+    func excluding(_ covered: [AnalysisRange]) -> [AnalysisRange] {
+        var cursor = start
+        var gaps: [AnalysisRange] = []
+        for span in covered where span.end > cursor {
+            if span.start >= end { break }
+            if cursor < span.start { gaps.append(AnalysisRange(start: cursor, end: span.start)) }
+            cursor = min(end, span.end)
+        }
+        if cursor < end { gaps.append(AnalysisRange(start: cursor, end: end)) }
+        return gaps
+    }
+}
+
+struct SourceFileStamp: Equatable {
+    let size: Int64
+    let modified: TimeInterval
+    let fileNumber: UInt64?
+    let volumeNumber: UInt64?
+
+    // Saved cloud fingerprints predate file identity checks in the upload preview.
+    var cacheStamp: String { "\(size)|\(modified)" }
 }
 
 struct SuggestionOrigin: Codable, Equatable {
@@ -56,6 +79,7 @@ struct CloudRun: Codable, Identifiable {
     var endpointHost: String?
     var options: CloudTaskOptions?
     var batchID: String?
+    var listeningQuestions: [ListeningQuestion]?
 
     var hasCurrentResult: Bool { status == "完成" || status == "无可靠结果" }
 }
@@ -78,6 +102,8 @@ struct CloudContext: Codable {
         var source: String
         var fields: [String: Field]
         var metrics: [String: Double]
+        var relation: ListeningRelation?
+        var runID: String?
     }
     var range: AnalysisRange
     var bpm: Double?
@@ -91,6 +117,10 @@ struct CloudContext: Codable {
     var warnings: [String: [String]]?
     var coverage: [String: [AnalysisCoverage]]?
     var omittedDetailCounts: [String: Int]?
+    var listeningStage: ListeningStage?
+    var targetRange: AnalysisRange?
+    var trackDuration: Double?
+    var listeningInputs: [ListeningInput]?
 
     func data() throws -> Data {
         let encoder = JSONEncoder()
@@ -108,12 +138,20 @@ struct CloudFinding: Codable {
     var content: String
     var uncertainty: String
     var evidenceIDs: [String]
+    var interpretation: String?
+    var audibleEvidence: String?
+    var verdict: String?
+    var relation: ListeningRelation?
 }
 
 struct CloudAnswer: Codable {
     var findings: [CloudFinding]
+    var listeningQuestions: [ListeningQuestion]?
 
     func validated(context: CloudContext, task: CloudTaskKind) throws -> CloudAnswer {
+        if let stage = context.listeningStage {
+            return try validatedListening(context: context, stage: stage)
+        }
         let evidence = Set(context.items.map(\.id)).union(context.audioReferences?.map(\.id) ?? (task == .audio ? ["audio"] : []))
         guard findings.count <= 100 else { throw CloudError.invalidResult("分析条目超过上限。") }
         for finding in findings {
@@ -137,6 +175,9 @@ struct CloudAnswer: Codable {
 
 extension SongRecord {
     func cloudContext(in range: AnalysisRange, options: CloudTaskOptions? = nil) -> CloudContext {
+        if let options, let stage = options.listeningStage {
+            return listeningContext(in: range, options: options, stage: stage)
+        }
         let requestedScopes = options?.focusRanges ?? []
         let usesExplicitScopes = !requestedScopes.isEmpty
         let scopes = usesExplicitScopes ? requestedScopes : [range]
@@ -199,6 +240,9 @@ extension SongRecord {
                 return true
             }
             guard context.items.count < previousCount else {
+                if options?.listeningStage == .synthesis {
+                    throw CloudError.configuration("整曲汇总的必要证据超过 512 KB。首轮分析已保存，可通过 JSON 或 MCP 时间轴按段读取。")
+                }
                 throw CloudError.configuration("所选范围的必要分析记录仍超过 512 KB，请缩小选区。")
             }
             context.omittedDetailCounts = omitted
@@ -211,15 +255,20 @@ extension SongRecord {
         try cloudInputFingerprint(data: preparedCloudInput(in: range, options: options).data, options: options)
     }
 
+    func sourceFileStamp() throws -> SourceFileStamp {
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        return SourceFileStamp(size: (attributes[.size] as? NSNumber)?.int64Value ?? 0,
+                               modified: (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
+                               fileNumber: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                               volumeNumber: (attributes[.systemNumber] as? NSNumber)?.uint64Value)
+    }
+
     func cloudInputFingerprint(data: Data, options: CloudTaskOptions?) throws -> String {
         var data = data
         // The audio digest is computed for cache reuse before uploading. The
         // file stamp also catches ordinary in-place edits during a live task.
-        let attributes = try FileManager.default.attributesOfItem(atPath: path)
-        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let stamp = "\(size)|\(modified)"
-        data.append(Data(stamp.utf8))
+        let stamp = try sourceFileStamp()
+        data.append(Data(stamp.cacheStamp.utf8))
         for source in options?.audioSources.filter({ $0 != .original }) ?? [] {
             guard let file = stems[source.rawValue] else { throw CloudError.configuration("缺少\(source.title)，请先运行分轨分析。") }
             let values = try FileManager.default.attributesOfItem(atPath: file)
@@ -239,9 +288,16 @@ extension SongRecord {
 
     mutating func reconcileCloudResults() {
         guard var runs = cloudRuns else { return }
+        var currentRunIDs = Set<String>()
         for index in runs.indices where ["完成", "无可靠结果", "待更新"].contains(runs[index].status) {
             let current = try? cloudInputFingerprint(in: runs[index].range, options: runs[index].options)
-            if current != runs[index].inputFingerprint { runs[index].status = "待更新" }
+            // A successful source run may have returned zero marks. Track its
+            // availability explicitly when propagating changes to a later pass.
+            let dependencies = runs[index].options?.inputRunIDs ?? []
+            if current != runs[index].inputFingerprint || !dependencies.allSatisfy(currentRunIDs.contains) {
+                runs[index].status = "待更新"
+            }
+            if runs[index].hasCurrentResult { currentRunIDs.insert(runs[index].id) }
             // Runs only depend on already-existing findings, so append order is
             // dependency order. Propagate before evaluating a later summary.
             if runs[index].status == "待更新" {
@@ -274,16 +330,27 @@ extension SongRecord {
             throw CloudError.invalidResult("分析任务记录已不存在。")
         }
         let stale = try cloudInputFingerprint(in: run.range, options: run.options) != run.inputFingerprint
+        if run.options?.listeningStage == .original {
+            cloudRuns?[index].listeningQuestions = answer.listeningQuestions
+        }
         for finding in answer.findings {
             let origin = SuggestionOrigin(runID: run.id, provider: run.provider, model: run.actualModel ?? run.model,
                                           evidenceIDs: finding.evidenceIDs, uncertainty: finding.uncertainty, stale: stale)
             // Separate insight marks avoid changing section identities or
             // overwriting confirmed labels while a request is running.
+            var fields = ["label": ReviewedText(suggested: finding.label, origin: origin),
+                          "content": ReviewedText(suggested: finding.content, origin: origin),
+                          "category": ReviewedText(suggested: finding.category, origin: origin)]
+            let listening = run.options?.listeningStage != nil
+            if listening {
+                for (name, value) in [("interpretation", finding.interpretation), ("audibleEvidence", finding.audibleEvidence),
+                                      ("verdict", finding.verdict)] {
+                    if let value, !value.isEmpty { fields[name] = ReviewedText(suggested: value, origin: origin) }
+                }
+            }
             marks.append(Mark(kind: "insight", start: finding.start, end: finding.end,
-                              source: "\(run.provider)/\(run.actualModel ?? run.model)",
-                              fields: ["label": ReviewedText(suggested: finding.label, origin: origin),
-                                       "content": ReviewedText(suggested: finding.content, origin: origin),
-                                       "category": ReviewedText(suggested: finding.category, origin: origin)]))
+                              source: "\(run.provider)/\(run.actualModel ?? run.model)", fields: fields,
+                              relation: listening ? finding.relation : nil))
         }
         cloudRuns?[index].status = stale ? "待更新" : answer.findings.isEmpty ? "无可靠结果" : "完成"
         cloudRuns?[index].finishedAt = Date()

@@ -1,7 +1,7 @@
 import Foundation
 
 enum CloudAudioSource: String, Codable, CaseIterable, Identifiable {
-    case original, vocals, drums, bass
+    case original, vocals, drums, bass, other
     var id: Self { self }
     var title: String {
         switch self {
@@ -9,6 +9,7 @@ enum CloudAudioSource: String, Codable, CaseIterable, Identifiable {
         case .vocals: "人声轨"
         case .drums: "鼓轨"
         case .bass: "贝斯轨"
+        case .other: "其他伴奏轨"
         }
     }
     var evidenceID: String { self == .original ? "audio" : "audio_" + rawValue }
@@ -32,6 +33,9 @@ struct CloudTaskOptions: Codable, Equatable {
     var inputInsightIDs: [String] = []
     var compactContext = false
     var missingRanges: [AnalysisRange] = []
+    var listeningStage: ListeningStage?
+    var targetRange: AnalysisRange?
+    var inputRunIDs: [String]?
 
     func validate(task: CloudTaskKind, range: AnalysisRange, duration: Double) throws {
         let ranges = focusRanges.isEmpty ? [range] : focusRanges
@@ -54,6 +58,73 @@ struct CloudTaskOptions: Codable, Equatable {
     }
 }
 
+struct WholeSongPlan: Equatable {
+    static let sourceChanged = CloudError.configuration("预览后的原曲文件已变化，请重新打开听析预览并核对音源。")
+
+    struct Window: Equatable {
+        let target: AnalysisRange
+        let audio: AnalysisRange
+    }
+
+    let trackID: String
+    let sourceStamp: SourceFileStamp
+    let windows: [Window]
+    let allowedStems: [CloudAudioSource]
+    let maximumRequests: Int
+    var requiresSummary: Bool { windows.count > 1 }
+    var requestCount: Int { windows.count + (requiresSummary ? 1 : 0) + (allowedStems.isEmpty ? 0 : 1) }
+
+    static func make(song: SongRecord, connection: ModelConnection, allowedStems: [CloudAudioSource],
+                     maximumRequests: Int) throws -> Self {
+        try connection.validate()
+        guard song.duration.isFinite, song.duration > 0, (1...50).contains(maximumRequests) else {
+            throw CloudError.configuration("整曲时长或请求上限无效；每批可允许 1–50 次请求。")
+        }
+        let available = Set(song.availableListeningStems)
+        guard available.isSuperset(of: allowedStems), Set(allowedStems).count == allowedStems.count else {
+            throw CloudError.configuration("请选择歌曲中已有的补听分轨。")
+        }
+        let limit = min(connection.maxAudioSeconds, CloudAudioReference.maximumPCMSeconds)
+        let context = min(3, limit / 6)
+        let boundaries = Set(song.sections.flatMap { [$0.start, $0.end] }).sorted()
+        var windows: [Window] = []
+        var cursor = 0.0
+        // Only the target owns new findings. Neighbouring audio gives attacks and
+        // releases crossing a boundary context without counting them twice.
+        while cursor < song.duration {
+            let audioStart = max(0, cursor - context)
+            let proposedEnd = audioStart + limit
+            // Uploaded duration is checked after subtracting the start. At a
+            // fractional timestamp that subtraction can round one ULP over budget.
+            let furthest = proposedEnd - audioStart > limit ? proposedEnd.nextDown : proposedEnd
+            var stop = song.duration
+            if furthest < song.duration {
+                let ideal = furthest - context
+                let tolerance = min(3, limit * 0.1)
+                stop = boundaries.last { $0 <= ideal && $0 >= ideal - tolerance && $0 > cursor } ?? ideal
+            }
+            let target = AnalysisRange(start: cursor, end: stop)
+            let audio = AnalysisRange(start: audioStart, end: min(song.duration, min(furthest, stop + context)))
+            windows.append(Window(target: target, audio: audio))
+            guard windows.count <= maximumRequests else {
+                throw CloudError.configuration("整曲听析超过 \(maximumRequests) 次请求的预算，请调整连接时长或请求上限。")
+            }
+            cursor = stop
+        }
+        let plan = Self(trackID: song.trackID, sourceStamp: try song.sourceFileStamp(), windows: windows,
+                        allowedStems: allowedStems, maximumRequests: maximumRequests)
+        guard plan.requestCount <= maximumRequests else {
+            throw CloudError.configuration("整曲听析最多需要 \(plan.requestCount) 次请求，超过所选上限 \(maximumRequests)。")
+        }
+        return plan
+    }
+}
+
+extension CloudAudioReference {
+    // 24 kHz stereo PCM16, including space for WAV headers within the 20 MiB limit.
+    static let maximumPCMSeconds = Double(20 * 1024 * 1024 - 4096) / 96000
+}
+
 struct CloudBatchPlan {
     var ranges: [AnalysisRange]
     var audioSources: [CloudAudioSource]
@@ -69,7 +140,7 @@ struct CloudBatchPlan {
         let sources = Double(max(1, audioSources.count))
         // Every attachment is 24 kHz stereo PCM16; reserve WAV headers inside
         // the same 20 MB payload ceiling enforced by the transport boundary.
-        let audioLimit = min(connection.maxAudioSeconds / sources, (20 * 1024 * 1024 - 4096) / (96000 * sources))
+        let audioLimit = min(connection.maxAudioSeconds, CloudAudioReference.maximumPCMSeconds) / sources
         let window = audioSources.isEmpty ? windowSeconds : min(windowSeconds, audioLimit)
         guard window >= 0.1 else { throw CloudError.configuration("音频上限过小，无法规划片段。") }
         let boundaries = Set([0, song.duration] + song.sections.flatMap { [$0.start, $0.end] })
@@ -102,9 +173,25 @@ struct CloudBatch: Codable, Identifiable {
     var status = "分析中"
     var message: String?
     var mode: String?
+    var allowedStems: [CloudAudioSource]?
 }
 
 extension SongRecord {
+    var availableListeningStems: [CloudAudioSource] {
+        CloudAudioSource.allCases.filter { source in
+            guard source != .original, let path = stems[source.rawValue] else { return false }
+            let resource = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey, .isReadableKey])
+            return resource?.isRegularFile == true && resource?.isReadable == true
+        }
+    }
+
+    func listeningFindingIDs(from runIDs: Set<String>) -> [String] {
+        marks.compactMap { row in
+            guard row.kind == "insight", let id = row.fields["content"]?.origin?.runID, runIDs.contains(id) else { return nil }
+            return row.id
+        }.sorted()
+    }
+
     func currentInsightIDs(in ranges: [AnalysisRange]) -> [String] {
         marks.filter { row in
             let task = cloudRuns?.first { $0.id == row.fields["label"]?.origin?.runID }?.task
@@ -163,7 +250,7 @@ extension SongRecord {
         mergedRanges(ranges).reduce(0) { $0 + $1.duration }
     }
 
-    private static func mergedRanges(_ ranges: [AnalysisRange]) -> [AnalysisRange] {
+    static func mergedRanges(_ ranges: [AnalysisRange]) -> [AnalysisRange] {
         var merged: [AnalysisRange] = []
         for range in ranges.filter({ $0.duration > 0 }).sorted(by: { $0.start < $1.start }) {
             if let last = merged.last, range.start <= last.end { merged[merged.count - 1].end = max(last.end, range.end) }
@@ -177,13 +264,6 @@ extension SongRecord {
             (runIDs == nil || runIDs?.contains(run.id) == true) && [.audio, .interpretation].contains(run.task) && ["完成", "无可靠结果"].contains(run.status)
         }.flatMap { $0.options?.focusRanges.isEmpty == false ? $0.options?.focusRanges ?? [] : [$0.range] }
             .map { AnalysisRange(start: max(range.start, $0.start), end: min(range.end, $0.end)) }
-        var cursor = range.start
-        var gaps: [AnalysisRange] = []
-        for span in Self.mergedRanges(measured) {
-            if span.start > cursor { gaps.append(AnalysisRange(start: cursor, end: span.start)) }
-            cursor = max(cursor, span.end)
-        }
-        if cursor < range.end { gaps.append(AnalysisRange(start: cursor, end: range.end)) }
-        return gaps
+        return range.excluding(Self.mergedRanges(measured))
     }
 }

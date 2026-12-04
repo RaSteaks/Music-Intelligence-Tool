@@ -25,13 +25,18 @@ struct ReviewCard: View {
     ]
 
     private var fieldKeys: [String] {
-        ["label", "mood", "content"] + ["degree", "meter", "groove"].filter { row.fields[$0] != nil }
+        if row.fields["audibleEvidence"] != nil {
+            return ["label", "content", "interpretation", "audibleEvidence"].filter { row.fields[$0] != nil }
+        }
+        return ["label", "mood", "content"] + ["degree", "meter", "groove"].filter { row.fields[$0] != nil }
     }
     private func fieldTitle(_ key: String) -> String {
         switch key {
         case "label": row.kind == "lyric" ? "唱词" : "名称"
         case "mood": "听感"
-        case "content": "音乐内容"
+        case "content": row.fields["audibleEvidence"] != nil ? "直接观察" : "音乐内容"
+        case "interpretation": "听感解读"
+        case "audibleEvidence": "听觉依据"
         case "degree": "和声级数候选"
         case "meter": "拍号线索"
         case "groove": "律动线索"
@@ -110,6 +115,23 @@ struct ReviewCard: View {
     }
 
     @ViewBuilder private var listening: some View {
+        if let verdict = row.fields["verdict"]?.value {
+            Text("补听结果 · " + listeningVerdictTitle(verdict)).font(.callout)
+        }
+        if let relation = row.effectiveRelation {
+            let titles = ["repeat": "重复", "variation": "变奏", "contrast": "对比", "return": "回归"]
+            DisclosureGroup("关联片段 · " + (titles[relation.type] ?? relation.type)) {
+                ForEach(relation.ranges, id: \.start) { range in
+                    Button {
+                        studio.chooseStem("原曲")
+                        studio.audition(range.start...range.end)
+                    } label: {
+                        Label(clockText(range.start) + " — " + clockText(range.end), systemImage: "play.fill")
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
         if ["repetition", "melody_motif"].contains(row.kind), let start = row.metrics["reference_start_s"], let end = row.metrics["reference_end_s"] {
             Button("循环试听参考片段") { studio.audition(start...end) }.controlSize(.small)
         }
@@ -265,6 +287,10 @@ struct ReviewCard: View {
               a >= 0, b <= song.duration, row.kind == "note" ? a <= b : a < b else {
             studio.notice = "请输入歌曲时长内的有效起止时间。"; return
         }
+        if let nextOccurrence = row.relation?.ranges.dropFirst().first, b > nextOccurrence.start {
+            studio.notice = "第一处关联片段的终点须在下一处开始之前，或与其起点相接。"
+            return
+        }
         let saved = studio.edit { doc in
             guard let i = doc.marks.firstIndex(where: { $0.id == row.id }) else { return }
             if row.kind == "section" {
@@ -274,6 +300,10 @@ struct ReviewCard: View {
                 if b != row.end { doc.moveBoundary(left: row.id, to: b) }
             } else {
                 doc.marks[i].start = a; doc.marks[i].end = b
+                if doc.marks[i].relation != nil {
+                    // Timeline queries and the inspector share the relation's first occurrence.
+                    doc.marks[i].relation?.ranges[0] = AnalysisRange(start: a, end: b)
+                }
                 doc.marks[i].startConfirmed = true; doc.marks[i].endConfirmed = true
                 if row.kind == "lyric" { doc.invalidateWords(from: min(a,row.start), to: max(b,row.end)) }
             }

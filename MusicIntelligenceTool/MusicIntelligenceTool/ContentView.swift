@@ -486,6 +486,15 @@ struct ContentView: View {
         ScrollView {
         VStack(alignment:.leading,spacing:10) {
             Text("分析状态").font(.headline)
+            if let song = studio.song, let batch = song.cloudBatches?.last(where: { $0.mode == "wholeSong" }),
+               let analysis = song.wholeSongAnalyses?[batch.id] {
+                WholeSongStatus(batch: batch, analysis: analysis,
+                                overviews: song.marks.filter { analysis.overviewIDs.contains($0.id) }) { item in
+                    showStatus = false
+                    studio.select(item)
+                }
+                Divider()
+            }
             ForEach(AnalysisJob.allCases) { j in
                 HStack { Text(j.title); Spacer(); Text(studio.song?.status[j.rawValue] ?? "未运行").foregroundStyle(.secondary) }
                 if let warnings = studio.song?.warnings?[j.rawValue], !warnings.isEmpty {
@@ -498,7 +507,13 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                         ForEach(runs.reversed()) { run in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(run.task.title + " · " + run.status)
+                                Text((run.options?.listeningStage.map { stage in
+                                    switch stage {
+                                    case .original: "整曲听析 · 原曲"
+                                    case .verification: "整曲听析 · 分轨补听"
+                                    case .synthesis: "整曲听析 · 汇总"
+                                    }
+                                } ?? run.task.title) + " · " + run.status)
                                 Text(run.provider + " / " + (run.actualModel ?? run.model)).font(.caption)
                                 Text(clockText(run.range.start) + " — " + clockText(run.range.end)).font(.caption.monospacedDigit())
                                 if let message = run.message { Text(message).font(.caption).foregroundStyle(.secondary) }

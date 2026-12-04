@@ -20,6 +20,20 @@ def read_song(track_id):
     return json.loads((ROOT / track_id / "analysis.json").read_text())
 
 
+def current_relation(row):
+    relation = row.get("relation")
+    if not relation or row.get("analysisStale"):
+        return None
+    observation = row["fields"].get("content", {})
+    if observation.get("rejected") or (observation.get("origin") or {}).get("stale"):
+        return None
+    # Reviewed boundaries take precedence over an older set of model occurrences.
+    ranges = relation["ranges"]
+    if ranges and (ranges[0]["start"], ranges[0]["end"]) == (row["start"], row["end"]):
+        return relation
+    return None
+
+
 def effective(row, confirmed_only=False):
     fields = {}
     hints = {}
@@ -47,6 +61,10 @@ def effective(row, confirmed_only=False):
         item.update(hints=hints, metrics={} if row.get("analysisStale") else row["metrics"])
         if "modelTags" in row and not row.get("analysisStale") and not row["fields"].get("label", {}).get("rejected"):
             item["model_tags"] = row["modelTags"]
+        # The relation is a model observation. Confirming a different field
+        # (e.g. the title) does not certify all its occurrences.
+        if relation := current_relation(row):
+            item["relation"] = relation
     if row.get("analysisStale"):
         item["analysis_stale"] = True
     if row.get("relatedIDs"):
@@ -75,12 +93,14 @@ def analyze_music(path: str) -> dict[str, object]:
 @server.tool()
 def get_music_overview(track_id: str) -> dict[str, object]:
     """Return revision, statuses, coverage and section, mood, loudness, rhythm, melody and repetition
-    summaries. Include current activity/insight candidates and cloud task metadata."""
+    summaries. whole_song_analyses is keyed by batch ID and includes original-audio
+    coverage, finding IDs, missing ranges and questions for optional stem verification."""
     song = read_song(track_id)
     return {"track_id": track_id, "revision": song["revision"], "duration_s": song["duration"],
             "bpm": song.get("bpm"), "key": song.get("key"), "status": song["status"],
             "sections": [item for m in sorted(song["marks"], key=lambda r: r["start"]) if m["kind"] == "section" and (item := effective(m)) is not None],
             "section_analyses": song.get("sectionAnalyses") or {},
+            "whole_song_analyses": song.get("wholeSongAnalyses") or {},
             "emotions": [item for m in song["marks"] if m["kind"] == "emotion" and (item := effective(m)) is not None],
             "insights": [item for m in song["marks"] if m["kind"] == "insight" and (item := effective(m)) is not None],
             "cloud_runs": [{key: value for key, value in run.items() if key != "context"}
@@ -108,19 +128,33 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
     """Query [start_s,end_s) in original audio seconds. Types: section, beat, downbeat, onset, acoustic,
     emotion, chord, key, key_region, modulation, lyric, word, note, insight, loudness, event,
     rhythm_beat, tempo, rhythm_summary, repetition, pitch, melody_note, melody_summary, melody_phrase, melody_motif. Stale or rejected suggestions are
-    excluded unless the field has a human confirmation. Hints are separate from confirmed values."""
+    excluded unless the field has a human confirmation. Hints are separate from confirmed values.
+    A relation matches any of its occurrences and is returned once, with the actual occurrence ranges."""
     if not (math.isfinite(start_s) and math.isfinite(end_s) and 0 <= start_s < end_s):
         raise ValueError("无效的时间范围")
     song = read_song(track_id)
-    items = []
-    for row in sorted(song["marks"], key=lambda r: r["start"]):
+    matches = []
+    for row in song["marks"]:
         if types is not None and row["kind"] not in types:
             continue
-        if row["start"] >= end_s or (row["end"] <= start_s and row["start"] < start_s):
+        if "audibleEvidence" in row["fields"]:
+            stale_time = row.get("analysisStale") or (row["fields"].get("content", {}).get("origin") or {}).get("stale")
+            if stale_time and not (row["startConfirmed"] and row["endConfirmed"]):
+                # A confirmed observation survives in the overview and full record.
+                # Its stale model timestamp cannot establish a temporal match.
+                continue
+        # A theme can recur after an unrelated passage. Match actual occurrences
+        # and order by the first occurrence within this query, not the gap.
+        relation = None if confirmed_only else current_relation(row)
+        ranges = relation["ranges"] if relation else (row,)
+        first = next((r["start"] for r in ranges if r["start"] < end_s and
+                      (r["end"] > start_s or r["start"] == start_s)), None)
+        if first is None:
             continue
         item = effective(row, confirmed_only)
         if item is not None:
-            items.append(item)
+            matches.append((first, item))
+    items = [item for _, item in sorted(matches, key=lambda match: match[0])]
     return {"track_id": track_id, "revision": song["revision"], "status": song["status"], "items": items}
 
 

@@ -184,6 +184,20 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                 song["marks"].append(insight)
             song["cloudRuns"] = [{"id":"fixture-run", "task":"interpretation", "provider":"openRouter", "model":"fixture", "range":{"start":13,"end":14}, "inputRevision":1, "inputFingerprint":"fixture", "promptVersion":"fixture", "createdAt":0, "status":"待更新"}]
 
+            theme = worker.mark("insight", 16, 17, "fixture", "主题回归")
+            theme["fields"]["content"] = {"suggested": "末段重现相同动机"}
+            theme["relation"] = {"type": "return", "ranges": [{"start": 16, "end": 17}, {"start": 21, "end": 22}]}
+            song["marks"].append(theme)
+            old_timing = worker.mark("insight", 17, 18, "fixture", "旧时间")
+            old_timing["fields"].update(content={"confirmed": "人声进入", "origin": {"stale": True}},
+                                        audibleEvidence={"suggested": "人声轨"})
+            old_timing["analysisStale"] = True
+            song["marks"].append(old_timing)
+            song["wholeSongAnalyses"] = {"listening-batch": {
+                "heardRanges": [{"start": 0, "end": 22}], "findingRanges": theme["relation"]["ranges"],
+                "missingRanges": [], "findingIDs": [theme["id"]], "overviewIDs": [], "questions": [],
+            }}
+
             stale_emotion = worker.mark("emotion", 14, 15, "fixture", "过期情绪")
             stale_emotion["analysisStale"] = True
             reviewed_rhythm = worker.mark("rhythm_summary", 14, 15, "fixture", "过期速度")
@@ -229,6 +243,8 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNotNone(overview.structuredContent, overview.content)
                         self.assertEqual(overview.structuredContent["revision"],1)
                         self.assertEqual(overview.structuredContent["section_analyses"], song["sectionAnalyses"])
+                        self.assertEqual(overview.structuredContent["whole_song_analyses"], song["wholeSongAnalyses"])
+                        self.assertIn(old_timing["id"], [i["id"] for i in overview.structuredContent["insights"]])
                         mood = next(item for item in overview.structuredContent["emotions"] if item["id"] == window["id"])
                         self.assertEqual(mood["model_tags"], ["background", "calm"])
                         self.assertNotIn(stale_emotion["id"], [item["id"] for item in overview.structuredContent["emotions"]])
@@ -252,6 +268,14 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                             track_id=track, start_s=14, end_s=15, types=["rhythm_summary"], confirmed_only=True
                         ))).structuredContent["items"]
                         self.assertEqual(reviewed[0]["fields"], expected_meter)
+                        for lo, hi, expected in [(16, 17, True), (17, 21, False), (21, 22, True), (16, 22, True)]:
+                            result = await session.call_tool("get_music_timeline", dict(
+                                track_id=track, start_s=lo, end_s=hi, types=["insight"]))
+                            hits = [item for item in result.structuredContent["items"] if item["id"] == theme["id"]]
+                            self.assertNotIn(old_timing["id"], [item["id"] for item in result.structuredContent["items"]])
+                            self.assertEqual(len(hits), int(expected))
+                            if hits:
+                                self.assertEqual(hits[0]["relation"], theme["relation"])
 
                         invalid = await session.call_tool("get_music_overview",{"track_id":"../secret"})
                         self.assertTrue(invalid.isError)
