@@ -252,6 +252,7 @@ struct SongRecord: Codable {
     var coverage: [String: [AnalysisCoverage]]?
     var completedRanges: [String: AnalysisRange]?
     var sectionAnalyses: [String: SectionAnalysis]?
+    var versionComparisons: [VersionComparison]?
     var wholeSongAnalyses: [String: WholeSongAnalysis]?
 
     var sections: [Mark] { marks.filter { $0.kind == "section" }.sorted { $0.start < $1.start } }
@@ -572,6 +573,15 @@ struct SongRecord: Codable {
         if next.schemaVersion < 7 { next.migrateLegacyKeyRegions() }
         next.refreshMusicalDetails()
         next.reconcileCloudResults()
+        if let entries = next.versionComparisons {
+            next.versionComparisons = entries.map { entry in
+                var checked = entry
+                checked.refreshFiles(owner: next.path)
+                checked.checkSections(owner: next, root: root)
+                checked.refreshDifferences(owner: next)
+                return checked
+            }
+        }
         // Rebuild after stale-result reconciliation, in the same atomic write
         // as the marks. Moving a boundary or deleting a finding updates its links.
         next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { ($0.id, next.analysis(for: $0)) })

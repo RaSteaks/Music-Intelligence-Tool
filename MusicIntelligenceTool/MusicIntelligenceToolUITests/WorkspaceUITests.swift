@@ -1,6 +1,60 @@
 import XCTest
 
 final class WorkspaceUITests: XCTestCase {
+    @MainActor func testSavingComparisonBoundsKeepsManualSyncPoint() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = XCUIApplication()
+        app.launchEnvironment["MIT_LIBRARY"] = directory.path
+        app.launchEnvironment["MIT_RUNTIME"] = directory.path
+        app.launchEnvironment["MIT_MCP_PORT"] = "0"
+        app.launch()
+        defer { app.terminate() }
+        openStudy(in: app)
+        app.descendants(matching: .any).matching(identifier: "analyzeMenu").firstMatch.click()
+        app.menuItems["同曲两段对照…"].click()
+        let sheet = app.sheets.firstMatch
+        let create = sheet.buttons["保存人工对应"]
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.click()
+        let adjust = sheet.descendants(matching: .any).matching(identifier: "调整").firstMatch
+        adjust.click()
+        app.menuItems["设片段内同步点"].click()
+        sheet.buttons["保存"].click()
+        XCTAssertTrue(sheet.staticTexts["已保存人工同步点。"].waitForExistence(timeout: 5))
+
+        let track = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("analysis.json").path) })
+        struct Record: Decodable {
+            struct Comparison: Decodable {
+                struct Passage: Decodable {
+                    struct Anchor: Decodable, Equatable { let a: Double; let b: Double; let manual: Bool? }
+                    let id: String
+                    let anchors: [Anchor]
+                }
+                let passages: [Passage]
+            }
+            let revision: Int
+            let versionComparisons: [Comparison]
+        }
+        func read() throws -> Record {
+            try JSONDecoder().decode(Record.self, from: Data(contentsOf: track.appendingPathComponent("analysis.json")))
+        }
+        let before = try read()
+        let passage = try XCTUnwrap(before.versionComparisons.first?.passages.first)
+        XCTAssertEqual(passage.anchors.count, 1)
+        XCTAssertEqual(passage.anchors.first?.manual, true)
+        adjust.click()
+        app.menuItems["修改对应区间"].click()
+        sheet.buttons["保存区间修改"].click()
+        XCTAssertTrue(sheet.staticTexts["已保存对应区间。"].waitForExistence(timeout: 5))
+        let after = try read()
+        let edited = try XCTUnwrap(after.versionComparisons.first?.passages.first)
+        XCTAssertGreaterThan(after.revision, before.revision)
+        XCTAssertEqual(edited.id, passage.id)
+        XCTAssertEqual(edited.anchors, passage.anchors)
+    }
+
     @MainActor func testEveryCatalogCategoryOffersRecordActions() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

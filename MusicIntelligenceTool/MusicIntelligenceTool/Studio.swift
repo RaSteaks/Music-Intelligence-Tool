@@ -191,6 +191,15 @@ final class Studio {
         var needsSave = true
         if FileManager.default.fileExists(atPath: file.path) {
             record = try JSONDecoder().decode(SongRecord.self, from: Data(contentsOf: file))
+            let previousVersions = record.versionComparisons
+            if let versions = previousVersions {
+                record.versionComparisons = versions.map { value in
+                    var updated = value
+                    updated.refreshFiles(owner: path.path)
+                    updated.checkSections(owner: record, root: root)
+                    return updated
+                }
+            }
             let previousStatus = record.status
             let previousCloudStatus = record.cloudRuns?.map(\.status)
             let previousBatchStatus = record.cloudBatches?.map(\.status)
@@ -210,7 +219,7 @@ final class Studio {
                 record.cloudBatches?[index].message = "批次已中断；已完成片段保留，重新运行可复用有效缓存。"
             }
             record.reconcileCloudResults()
-            needsSave = record.schemaVersion < SongRecord.currentSchemaVersion || record.sectionAnalyses == nil || record.status != previousStatus || record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus || record.marks != previousMarks
+            needsSave = record.versionComparisons != previousVersions || record.schemaVersion < SongRecord.currentSchemaVersion || record.sectionAnalyses == nil || record.status != previousStatus || record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus || record.marks != previousMarks
         } else if path == Bundle.main.url(forResource: "Study", withExtension: "wav")?.standardizedFileURL.resolvingSymlinksInPath(),
                   let example = Bundle.main.url(forResource: "Study", withExtension: "json") {
             record.marks = try JSONDecoder().decode(SongRecord.self, from: Data(contentsOf: example)).marks

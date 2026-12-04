@@ -6,6 +6,7 @@ mkdir -p "$check_dir"
 xcrun swiftc -parse-as-library -swift-version 5 \
   MusicIntelligenceTool/MusicIntelligenceTool/MusicalRelationships.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/MotifSearch.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/VersionComparison.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/SongRecord.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/CloudRecord.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/WholeSongListening.swift \

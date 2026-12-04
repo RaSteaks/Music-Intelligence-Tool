@@ -44,6 +44,8 @@ struct ContentView: View {
             switch sheet {
             case .analysis(let request):
                 AnalysisPreparationSheet(studio: studio, request: request)
+            case .versions(let sameSong):
+                if let song = studio.song { VersionComparisonSheet(studio: studio, song: song, sameSong: sameSong) }
             case .cloud(let compare):
                 CloudAnalysisSheet(studio: studio, compare: compare)
             case .delivery(let song):
@@ -287,6 +289,8 @@ struct ContentView: View {
                         Button("找相似乐句") {
                             if let range = studio.analysisScope?.range { Task { await studio.findMotif(in: range) } }
                         }
+                        Button("同曲两段对照…") { sheet = .versions(true) }
+                        Button("比较录音版本…") { sheet = .versions(false) }
                         Menu("更多分析") {
                             ForEach(AnalysisJob.allCases.filter { $0 != .structure && $0 != .lyrics }) { job in
                                 Button(job.title + "…") { prepareAnalysis([job], title: job.title) }
@@ -545,11 +549,13 @@ struct ContentView: View {
 private enum WorkspaceSheet: Identifiable {
     case analysis(AnalysisRequest)
     case cloud(compare: Bool)
+    case versions(Bool)
     // Hold the revision with the presentation, including while an analysis saves newer results.
     case delivery(SongRecord)
 
     var id: String {
         switch self {
+        case .versions(let same): same ? "passages" : "versions"
         case .analysis(let request): request.id.uuidString
         case .cloud(let compare): compare ? "comparison" : "cloud"
         case .delivery(let song): "delivery-\(song.trackID)-\(song.revision)"

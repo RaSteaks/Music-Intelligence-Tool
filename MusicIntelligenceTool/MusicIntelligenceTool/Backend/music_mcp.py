@@ -128,7 +128,7 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
     """Query [start_s,end_s) in original audio seconds. Types: section, beat, downbeat, onset, acoustic,
     emotion, chord, key, key_region, modulation, lyric, word, note, insight, loudness, event,
     rhythm_beat, tempo, rhythm_summary, repetition, pitch, melody_note, melody_summary, melody_phrase, melody_motif,
-    local_degree, word_music, emotion_turn, motif_hit, groove_hit, groove_summary. Stale or rejected suggestions are
+    local_degree, word_music, groove_hit, groove_summary, motif_hit, emotion_turn, version_pair. Stale or rejected suggestions are
     excluded unless the field has a human confirmation. Hints are separate from confirmed values.
     A relation matches any of its occurrences and is returned once, with the actual occurrence ranges."""
     if not (math.isfinite(start_s) and math.isfinite(end_s) and 0 <= start_s < end_s):
@@ -155,6 +155,21 @@ def get_music_timeline(track_id: str, start_s: float, end_s: float, types: list[
         item = effective(row, confirmed_only)
         if item is not None:
             matches.append((first, item))
+    # A version comparison has two independent clocks. Only its A-side can
+    # intersect this track's timeline, including when a B-only insertion overlaps numerically.
+    if types is None or "version_pair" in types:
+        for comparison in song.get("versionComparisons") or []:
+            for passage in comparison.get("passages", []):
+                a = passage.get("a")
+                if not a or a["start"] >= end_s or a["end"] <= start_s or passage.get("stale"):
+                    continue
+                if confirmed_only and not passage["confirmed"]:
+                    continue
+                matches.append((a["start"], {"id": passage["id"], "type": "version_pair",
+                    "start_s": a["start"], "end_s": a["end"], "other_track_id": comparison["trackID"],
+                    "other_range": passage.get("b"), "source": "user" if passage["confirmed"] else "local_alignment",
+                    "anchors": [p for p in passage.get("anchors", []) if not confirmed_only or p.get("manual")],
+                    **({"differences": passage["differences"]} if not confirmed_only and passage.get("differences") else {})}))
     items = [item for _, item in sorted(matches, key=lambda match: match[0])]
     return {"track_id": track_id, "revision": song["revision"], "status": song["status"], "items": items}
 

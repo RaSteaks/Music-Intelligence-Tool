@@ -4,6 +4,27 @@ import Testing
 
 @MainActor
 struct MusicalRelationshipTests {
+    @Test func editingPassageBoundsPreservesUsableManualAnchors() throws {
+        let a = AnalysisRange(start: 0, end: 8), b = AnalysisRange(start: 10, end: 20)
+        let early = VersionAnchor(a: 1, b: 12, manual: true)
+        let middle = VersionAnchor(a: 4, b: 17, manual: true)
+        let automatic = VersionAnchor(a: 6, b: 19)
+        var passage = VersionPassage(a: a, b: b, confirmed: true, anchors: [early, middle, automatic],
+                                     similarity: 0.94, shift: 2)
+        let originalID = passage.id
+        passage.confirm(a: a, b: b, sectionA: "verse", sectionB: nil)
+        #expect(passage.id == originalID && passage.anchors == [early, middle, automatic])
+        passage.confirm(a: a, b: AnalysisRange(start: 12, end: 21), sectionA: "verse", sectionB: nil)
+        let saved = try JSONDecoder().decode(VersionPassage.self, from: JSONEncoder().encode(passage))
+        #expect(saved.anchors == [middle] && saved.position(inB: 4) == 17)
+        #expect(saved.confirmed && !saved.stale && saved.similarity == nil && saved.shift == nil)
+        passage.stale = true
+        passage.confirm(a: passage.a, b: passage.b, sectionA: nil, sectionB: nil)
+        #expect(passage.anchors == [middle] && !passage.stale)
+        passage.confirm(a: a, b: nil, sectionA: nil, sectionB: nil)
+        #expect(passage.anchors.isEmpty)
+    }
+
     @Test func wordOwnersSurviveRealignmentAndRepeatedSyllables() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
