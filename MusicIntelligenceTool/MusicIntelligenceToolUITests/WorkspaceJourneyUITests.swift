@@ -20,7 +20,11 @@ final class WorkspaceJourneyUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["循环试听 · 00:12.00–00:41.80"].exists)
         XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "cuePoints").firstMatch.value as? String, "设置选区")
         next.click()
-        XCTAssertTrue(app.staticTexts["注释已自动保存。可在右侧修改，或从「导出与分享」查看结果。"].exists)
+        let saved = "注释已自动保存。可在右侧修改，或从「导出与分享」查看结果。"
+        let instruction = app.staticTexts["studyInstruction"]
+        let completed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@ OR label == %@", saved, saved),
+                                                  object: instruction)
+        XCTAssertEqual(XCTWaiter.wait(for: [completed], timeout: 5), .completed)
         attach(app, name: "示例体验添加并保存注释")
         next.click()
         XCTAssertTrue(app.buttons["exportJSON"].waitForExistence(timeout: 5))
@@ -33,8 +37,15 @@ final class WorkspaceJourneyUITests: XCTestCase {
         let fileName = app.textFields.matching(NSPredicate(format: "value == %@", "Study.analysis.json")).firstMatch
         XCTAssertTrue(fileName.waitForExistence(timeout: 5))
         app.typeKey("g", modifierFlags: [.command, .shift])
-        app.typeText(directory.path)
+        app.typeText(directory.path + "/")
         app.typeKey(.return, modifierFlags: [])
+        // Only confirm the save once the panel has navigated to the isolated directory.
+        let location = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@ OR label == %@",
+                                                                           directory.lastPathComponent, directory.lastPathComponent)).firstMatch
+        guard location.waitForExistence(timeout: 5) else {
+            XCTFail("The save panel did not reach the test directory. " + app.dialogs.debugDescription)
+            return
+        }
         app.typeKey(.return, modifierFlags: [])
         let export = directory.appendingPathComponent("Study.analysis.json")
         let written = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in

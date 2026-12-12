@@ -2,7 +2,8 @@ import SwiftUI
 
 @main
 struct MusicIntelligenceToolApp: App {
-    @State private var studio = Studio()
+    @NSApplicationDelegateAdaptor(StudioDelegate.self) private var delegate
+    private var studio: Studio { delegate.studio }
     @State private var page = AppPage.workspace
     var body: some Scene {
         Window("音乐分析工作台", id: "studio") {
@@ -26,5 +27,20 @@ struct MusicIntelligenceToolApp: App {
                 Button("设置…") { page = .settings }.keyboardShortcut(",")
             }
         }
+    }
+}
+
+@MainActor
+private final class StudioDelegate: NSObject, NSApplicationDelegate {
+    let studio = Studio()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard studio.isSaving else { return .terminateNow }
+        // A just-confirmed edit may still be encoding when the user presses Command-Q.
+        Task {
+            await studio.waitForPendingWrites()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

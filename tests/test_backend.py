@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "MusicIntelligenceTool/MusicIntelligenceTool"
 sys.path.insert(0, str(APP / "Backend"))
+from analysis_support import spectrum
 import analysis_worker as worker
 import model_environment as environment
 import music_mcp as api
@@ -59,6 +60,7 @@ class AnalysisTests(unittest.TestCase):
             curve = [r for r in result["marks"] if r["kind"] == "acoustic"]
             self.assertEqual(len(curve), 4)
             self.assertGreater(curve[0]["metrics"]["rms"], .3)
+            self.assertGreater(curve[0]["metrics"]["mid_share"], .99)
             self.assertNotIn("short_lufs", curve[0]["metrics"])
             self.assertNotIn("short_lufs", curve[1]["metrics"])
             self.assertIn("short_lufs", curve[3]["metrics"])
@@ -97,6 +99,19 @@ class AnalysisTests(unittest.TestCase):
             peak_metrics = json.loads(output.read_text())["marks"][0]["metrics"]
             self.assertEqual(peak_metrics["full_scale_fraction"], .5)
 
+            # Each sine lands on a separate FFT bin. At the centre of a full
+            # Hann window the tone's magnitude is amplitude * window_size / 4.
+            n_fft = 2048
+            phase = 2 * np.pi * np.arange(22050 * 3) / n_fft
+            sf.write(path, np.column_stack((.2*np.sin(10*phase), .4*np.sin(500*phase))), 22050, subtype="FLOAT")
+            _, _, power = spectrum(path, n_fft=n_fft)
+            for index, amplitude in ((10, .2), (500, .4)):
+                expected = (amplitude*n_fft/4)**2 / 2
+                self.assertAlmostEqual(power[index, 10] / expected, 1, places=5)
+            curve = worker.acoustic_or_harmony(path, "acoustics", 0, 3)["marks"]
+            middle = next(r["metrics"] for r in curve if r["kind"] == "acoustic" and r["start"] == 1)
+            self.assertAlmostEqual(middle["low_share"], .2, places=5)
+            self.assertAlmostEqual(middle["high_share"], .8, places=5)
 
     def test_harmony_does_not_fill_silent_gaps_and_scores_are_not_probabilities(self):
         import numpy as np
@@ -276,6 +291,25 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(len(hits), int(expected))
                             if hits:
                                 self.assertEqual(hits[0]["relation"], theme["relation"])
+
+                        # Simulate a Swift atomic save whose byte count and modification
+                        # time match the cached revision. Every tool must see the edit.
+                        saved = root/track/"analysis.json"
+                        before = saved.stat()
+                        song["revision"] = 2
+                        beat.update(start=11.0, end=11.0)
+                        replacement = saved.with_name("updated.json")
+                        replacement.write_text(json.dumps(song))
+                        self.assertEqual(before.st_size, replacement.stat().st_size)
+                        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                        replacement.replace(saved)
+                        timeline = (await session.call_tool("get_music_timeline", params)).structuredContent
+                        self.assertEqual(timeline["revision"], 2)
+                        self.assertEqual(timeline["items"], [])
+                        overview = await session.call_tool("get_music_overview", {"track_id": track})
+                        self.assertEqual(overview.structuredContent["revision"], 2)
+                        record = await session.call_tool("get_music_record", {"track_id": track})
+                        self.assertEqual(record.structuredContent, song)
 
                         invalid = await session.call_tool("get_music_overview",{"track_id":"../secret"})
                         self.assertTrue(invalid.isError)

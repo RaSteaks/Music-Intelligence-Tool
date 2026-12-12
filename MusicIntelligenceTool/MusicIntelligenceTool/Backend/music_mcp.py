@@ -1,4 +1,5 @@
 """Local MCP tools. Swift owns the writer; all reads see atomic snapshots."""
+from functools import lru_cache
 import json
 import math
 import os
@@ -17,7 +18,18 @@ bridge = threading.Lock()
 def read_song(track_id):
     if not re.fullmatch(r"[a-f0-9]{64}", track_id):
         raise ValueError("无效的 track_id")
-    return json.loads((ROOT / track_id / "analysis.json").read_text())
+    path = ROOT / track_id / "analysis.json"
+    info = path.stat()
+    # Atomic saves replace the inode, even when size and timestamp match.
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return _read_snapshot(path, stamp)
+
+
+@lru_cache(maxsize=1)
+def _read_snapshot(path, stamp):
+    # Keep only the last parsed record. Handlers must treat it as read-only;
+    # the MCP transport serializes each response for the caller.
+    return json.loads(path.read_bytes())
 
 
 def current_relation(row):
@@ -96,9 +108,10 @@ def get_music_overview(track_id: str) -> dict[str, object]:
     summaries. whole_song_analyses is keyed by batch ID and includes original-audio
     coverage, finding IDs, missing ranges and questions for optional stem verification."""
     song = read_song(track_id)
+    sections = sorted((m for m in song["marks"] if m["kind"] == "section"), key=lambda r: r["start"])
     return {"track_id": track_id, "revision": song["revision"], "duration_s": song["duration"],
             "bpm": song.get("bpm"), "key": song.get("key"), "status": song["status"],
-            "sections": [item for m in sorted(song["marks"], key=lambda r: r["start"]) if m["kind"] == "section" and (item := effective(m)) is not None],
+            "sections": [item for m in sections if (item := effective(m)) is not None],
             "section_analyses": song.get("sectionAnalyses") or {},
             "whole_song_analyses": song.get("wholeSongAnalyses") or {},
             "emotions": [item for m in song["marks"] if m["kind"] == "emotion" and (item := effective(m)) is not None],

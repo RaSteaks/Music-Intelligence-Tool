@@ -81,7 +81,87 @@ struct MusicIntelligenceToolTests {
         #expect(metrics["mean_short_lufs"] == -15 && metrics["coverage_short_lufs"] == 0.4)
     }
 
-    @Test func deletingLyricsRemovesOnlyTargetAndItsWordsAndCanBeUndone() throws {
+    @Test func rerunningMelodyPreservesPriorityOfOverlappingReviews() throws {
+        var song = SongRecord(url: URL(fileURLWithPath: "/study.wav"), duration: 10)
+        let first = Mark.manual("melody_note", from: 2, to: 5, label: "保留人工音符")
+        let second = Mark(kind: "melody_note", start: 3, end: 4, source: "fixture",
+                          fields: ["label": ReviewedText(suggested: "A4", hint: "重听")])
+        let previous = Mark(kind: "pitch", start: 3, end: 3.05, source: "fixture")
+        let next = Mark(kind: "pitch", start: 3, end: 3.05, source: "fixture", metrics: ["midi_pitch": 69])
+        let detected = Mark(kind: "melody_note", start: 3, end: 4, source: "fixture",
+                            fields: ["label": ReviewedText(suggested: "G4")])
+        song.marks += [previous, first, second]
+        song.apply(JobResult(marks: [detected, next]), job: .melody, range: 3..<4)
+        #expect(song.marks.filter { $0.kind == "pitch" } == [next])
+        #expect(song.marks.filter { $0.kind == "melody_note" } == [first, second])
+
+        song.marks.removeAll { $0.id == first.id }
+        song.apply(JobResult(marks: [detected, next]), job: .melody, range: 3..<4)
+        let refreshed = try #require(song.marks.first { $0.id == second.id })
+        #expect(refreshed.fields["label"]?.suggested == "G4")
+        #expect(refreshed.fields["label"]?.hint == "重听")
+    }
+
+    @Test func failedEditLeavesLastRevisionIntactAndNextEditRefreshesSelectionAndSummaries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var song = SongRecord(url: root.appendingPathComponent("song.wav"), duration: 20)
+        let first = song.marks[0].id
+        song.split(first, at: 10)
+        song.marks.append(Mark(kind: "acoustic", start: 10, end: 12, source: "fixture", metrics: ["rms": 0.5]))
+        try song.save(in: root)
+        let studio = Studio(root: root)
+        studio.song = song
+        studio.selected = first
+        #expect(studio.loopRange == 0...10)
+
+        // Non-finite metrics fail JSON encoding after the edit has already been staged.
+        let failed = await studio.edit { $0.marks[0].metrics["rms"] = .nan }
+        #expect(!failed && studio.notice != nil && !studio.canUndo)
+        #expect(studio.song?.marks == song.marks && studio.song?.revision == song.revision)
+        #expect(Studio.savedRecord(in: root, trackID: song.trackID)?.revision == song.revision)
+
+        let saved = await studio.edit { $0.moveBoundary(left: first, to: 12) }
+        #expect(saved && studio.loopRange == 0...12)
+        let disk = try #require(Studio.savedRecord(in: root, trackID: song.trackID))
+        #expect(disk.revision == song.revision + 1)
+        #expect(disk.sectionAnalyses?[first]?.metrics["mean_rms"] == 0.5)
+        #expect(disk.sectionAnalyses?[song.sections[1].id]?.metrics["mean_rms"] == nil)
+        #expect(await studio.undo())
+        #expect(studio.loopRange == 0...10 && studio.song?.sectionAnalyses == song.sectionAnalyses)
+    }
+
+    @Test func versionWritesPreserveBothQueuedPassagesAndRejectOtherOwners() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let studio = Studio(root: root)
+        let audio = try #require(Bundle.main.url(forResource: "Study", withExtension: "wav"))
+        let song = SongRecord(url: audio, duration: 10)
+        studio.song = song
+        let version = VersionComparison(trackID: song.trackID, path: song.path, duration: song.duration,
+                                        revisionA: song.revision, fileA: AudioFileStamp(song.path), fileB: AudioFileStamp(song.path))
+        let left = VersionPassage(a: AnalysisRange(start: 0, end: 2), confirmed: true)
+        let right = VersionPassage(b: AnalysisRange(start: 4, end: 6), confirmed: true)
+        let writes = [left, right].map { passage in
+            Task {
+                try await studio.storeVersion(id: version.id, owner: song.trackID, creating: version) { current, _ in
+                    current.passages.append(passage)
+                }
+            }
+        }
+        for write in writes { try await write.value }
+        await #expect(throws: StudioError.self) {
+            try await studio.storeVersion(id: version.id, owner: "another song") { current, _ in
+                current.passages.removeAll()
+            }
+        }
+        let stored = try #require(Studio.savedRecord(in: root, trackID: song.trackID))
+        #expect(stored.revision == 2 && stored.versionComparisons == studio.song?.versionComparisons)
+        let saved = try #require(stored.versionComparisons?.first)
+        #expect(Set(saved.passages.map(\.id)) == [left.id, right.id])
+    }
+
+    @Test func deletingLyricsRemovesOnlyTargetAndItsWordsAndCanBeUndone() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let studio = Studio(root: root)
@@ -91,36 +171,36 @@ struct MusicIntelligenceToolTests {
         let other = Mark.manual("lyric", from: 4, to: 6, label: "保留这一句")
         let word = Mark(kind: "word", start: 2, end: 3, source: "WhisperX")
         let otherWord = Mark(kind: "word", start: 4, end: 5, source: "WhisperX")
-        studio.edit { $0.marks += [lyric, other, word, otherWord] }
+        await studio.edit { $0.marks += [lyric, other, word, otherWord] }
         let original = try #require(studio.song).marks
         studio.select(other)
-        studio.deleteMark(lyric.id)
+        await studio.deleteMark(lyric.id)
         #expect(studio.selected == other.id)
         #expect(studio.song?.marks == original.filter { $0.id != lyric.id && $0.id != word.id })
         #expect(studio.song?.status["alignment"] == "待更新")
-        #expect(studio.undo())
+        #expect(await studio.undo())
         #expect(studio.song?.marks.sorted { $0.id < $1.id } == original.sorted { $0.id < $1.id })
 
         studio.select(lyric)
-        studio.deleteMark(lyric.id)
+        await studio.deleteMark(lyric.id)
         #expect(studio.selected == nil)
         let revision = studio.song?.revision
-        studio.deleteMark(lyric.id)
-        studio.deleteMark("missing")
+        await studio.deleteMark(lyric.id)
+        await studio.deleteMark("missing")
         #expect(studio.song?.revision == revision)
         try studio.open(audio)
         #expect(studio.song?.marks.contains { $0.id == lyric.id || $0.id == word.id } == false)
         #expect(studio.song?.marks.contains { $0.id == other.id } == true)
 
-        studio.add("lyric")
+        await studio.add("lyric")
         let emptyID = try #require(studio.selected)
-        studio.deleteMark(emptyID)
+        await studio.deleteMark(emptyID)
         #expect(studio.song?.marks.contains { $0.id == emptyID } == false)
-        #expect(studio.undo())
+        #expect(await studio.undo())
         #expect(studio.song?.marks.contains { $0.id == emptyID } == true)
     }
 
-    @Test func catalogDeletionSupportsAllRecordKindsAndSharedCategories() throws {
+    @Test func catalogDeletionSupportsAllRecordKindsAndSharedCategories() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let studio = Studio(root: root)
@@ -134,33 +214,38 @@ struct MusicIntelligenceToolTests {
         let comparison = Mark(kind: "insight", start: 7, end: 8, source: "fixture",
                               fields: ["label": ReviewedText(suggested: "模型结论", origin: SuggestionOrigin(
                                 runID: "comparison", provider: "fixture", model: "fixture", evidenceIDs: [], uncertainty: ""))])
-        studio.edit {
+        await studio.edit {
             $0.marks += records + [eventInsight, comparison]
             $0.cloudBatches = [CloudBatch(ranges: [AnalysisRange(start: 7, end: 8)], audioSources: [],
                                          maximumRequests: 2, runIDs: ["comparison"], mode: "models")]
         }
-        let original = try #require(studio.song).marks
+        let before = try #require(studio.song)
+        let original = before.marks
+        let catalog = CatalogIndex(before)
+        #expect(catalog.items("event").contains { $0.id == eventInsight.id })
+        #expect(catalog.items("insight").contains { $0.id == eventInsight.id })
+        #expect(catalog.items("models").map(\.id) == [comparison.id])
         for mark in records + [eventInsight, comparison] {
-            let song = try #require(studio.song)
-            #expect(CatalogCategory.all.contains { CatalogCategory.items($0.id, in: song).contains { $0.id == mark.id } })
+            #expect(CatalogCategory.all.contains { catalog.items($0.id).contains { $0.id == mark.id } })
             studio.select(mark)
-            studio.deleteMark(mark.id)
+            await studio.deleteMark(mark.id)
             #expect(studio.selected == nil)
             #expect(studio.song?.marks.sorted { $0.id < $1.id } == original.filter { $0.id != mark.id }.sorted { $0.id < $1.id })
-            #expect(studio.undo())
+            #expect(await studio.undo())
             #expect(studio.song?.marks.sorted { $0.id < $1.id } == original.sorted { $0.id < $1.id })
         }
-        studio.deleteMark(eventInsight.id)
-        studio.deleteMark(comparison.id)
+        await studio.deleteMark(eventInsight.id)
+        await studio.deleteMark(comparison.id)
         try studio.open(audio)
         let saved = try #require(studio.song)
-        #expect(!CatalogCategory.items("event", in: saved).contains { $0.id == eventInsight.id })
-        #expect(!CatalogCategory.items("insight", in: saved).contains { $0.id == eventInsight.id || $0.id == comparison.id })
-        #expect(CatalogCategory.items("models", in: saved).isEmpty)
+        let savedCatalog = CatalogIndex(saved)
+        #expect(!savedCatalog.items("event").contains { $0.id == eventInsight.id })
+        #expect(!savedCatalog.items("insight").contains { $0.id == eventInsight.id || $0.id == comparison.id })
+        #expect(savedCatalog.items("models").isEmpty)
         #expect(saved.cloudBatches?.first?.runIDs == ["comparison"])
     }
 
-    @Test func deletingSectionsPreservesCoverageAndCanBeUndone() throws {
+    @Test func deletingSectionsPreservesCoverageAndCanBeUndone() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let studio = Studio(root: root)
@@ -172,20 +257,20 @@ struct MusicIntelligenceToolTests {
         let last = try #require(original.last)
 
         studio.select(middle)
-        studio.deleteMark(middle.id)
+        await studio.deleteMark(middle.id)
         #expect(studio.selected == first.id)
         #expect(studio.song?.sections.map(\.id) == [first.id, last.id])
         #expect(studio.song?.sections.first?.end == last.start)
-        studio.undo()
+        await studio.undo()
         #expect(studio.song?.sections == original)
 
-        studio.deleteMark(first.id)
+        await studio.deleteMark(first.id)
         #expect(studio.song?.sections.first?.start == first.start)
         #expect(studio.song?.sections.first?.fields == middle.fields)
-        studio.deleteMark(last.id)
+        await studio.deleteMark(last.id)
         #expect(studio.song?.sections.last?.end == last.end)
         let revision = studio.song?.revision
-        studio.deleteMark(middle.id)
+        await studio.deleteMark(middle.id)
         #expect(studio.song?.sections.map(\.id) == [middle.id])
         #expect(studio.song?.revision == revision)
     }

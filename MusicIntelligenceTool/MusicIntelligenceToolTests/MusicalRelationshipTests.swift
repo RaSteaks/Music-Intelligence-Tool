@@ -96,7 +96,7 @@ struct MusicalRelationshipTests {
         #expect(active.filter { $0.metrics["drum_s"] == 2.98 }.count == 1)
     }
 
-    @Test func activityChangesInvalidateOnlyOverlappingAutomaticMelody() throws {
+    @Test func activityChangesInvalidateOnlyOverlappingAutomaticMelody() async throws {
         var song = SongRecord(url: URL(fileURLWithPath: "/song.wav"), duration: 8)
         song.stems["vocals"] = "/vocals.wav"
         song.setMelodySource("original", in: 2...3)
@@ -126,12 +126,12 @@ struct MusicalRelationshipTests {
         try CloudAudio.testWAV(seconds: 8).write(to: audio)
         let studio = Studio(root: root)
         try studio.open(audio)
-        studio.edit { record in
+        await studio.edit { record in
             record.stems = song.stems
             record.marks.append(originalActivity)
             record.apply(JobResult(marks: notes, coverage: [coverage]), job: .melody, range: 0..<8)
         }
-        studio.deleteMark(originalActivity.id)
+        await studio.deleteMark(originalActivity.id)
         #expect(studio.song?.marks.first { $0.id == notes[0].id }?.analysisStale == true)
         #expect(studio.song?.marks.first { $0.id == notes[3].id }?.analysisStale != true)
     }

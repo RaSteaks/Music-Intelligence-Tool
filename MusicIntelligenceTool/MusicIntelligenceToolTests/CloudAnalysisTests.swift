@@ -216,7 +216,7 @@ struct CloudAnalysisTests {
         let window = Mark(kind: "emotion", start: 0.25, end: 0.75, source: "Music2Emo",
                           fields: ["label": ReviewedText(suggested: "平静")], metrics: ["arousal": 3, "valence": 5],
                           modelTags: ["calm", "background"])
-        studio.edit { record in
+        await studio.edit { record in
             record.split(record.sections[0].id, at: 1)
             record.marks.append(window)
         }
@@ -236,7 +236,7 @@ struct CloudAnalysisTests {
         #expect(detail.emotionWindowIDs == [window.id] && detail.summary.contains("平静"))
         #expect(detail.metrics["mean_valence"] == 5 && detail.metrics["coverage_arousal"] == 0.5)
         #expect(saved.sectionAnalyses?[saved.sections[1].id]?.insightIDs == [])
-        reopened.edit { record in record.marks.removeAll { $0.id == window.id } }
+        await reopened.edit { record in record.marks.removeAll { $0.id == window.id } }
         let updated = try #require(reopened.song?.sectionAnalyses?[firstID])
         #expect(updated.emotionWindowIDs.isEmpty && updated.insightIDs.isEmpty && updated.metrics["mean_valence"] == nil)
     }
@@ -283,7 +283,7 @@ struct CloudAnalysisTests {
         let options = CloudTaskOptions()
         let reviewed = Mark(kind: "beat", start: 0, end: 0, source: "fixture", startConfirmed: true,
                             fields: ["label": ReviewedText(confirmed: "", hint: "保留此拍")])
-        studio.edit { record in
+        await studio.edit { record in
             record.marks.append(reviewed)
             for index in 0..<5000 {
                 let time = Double(index) / 5000
@@ -308,7 +308,7 @@ struct CloudAnalysisTests {
         try await waitForCloud(studio)
         #expect(requestCount(fixture) == 1)
 
-        studio.edit { $0.marks.append(.manual("note", from: 0, to: 1, label: String(repeating: "注", count: 180_000))) }
+        await studio.edit { $0.marks.append(.manual("note", from: 0, to: 1, label: String(repeating: "注", count: 180_000))) }
         studio.startCloud(connectionID: connection.id, task: .interpretation, range: range)
         try await waitForCloud(studio)
         #expect(studio.notice?.contains("512 KB") == true && requestCount(fixture) == 1)
@@ -329,7 +329,7 @@ struct CloudAnalysisTests {
         studio.startCloud(connectionID: connection.id, task: .interpretation, range: range)
         try await waitForCloud(studio)
         try #require(studio.song?.cloudRuns?.last?.status == "完成")
-        studio.edit { record in
+        await studio.edit { record in
             let index = record.marks.firstIndex { $0.kind == "insight" }!
             record.marks[index].fields["label"]?.confirmed = ""
             record.marks[index].fields["content"]?.rejected = true
@@ -348,7 +348,7 @@ struct CloudAnalysisTests {
         try studio.externalModels.save(slow, newKey: "fixture-key")
         studio.startCloud(connectionID: slow.id, task: .interpretation, range: range)
         try await Task.sleep(for: .milliseconds(100))
-        studio.edit { $0.marks[0].fields["label"]?.confirmed = "运行期间校对" }
+        await studio.edit { $0.marks[0].fields["label"]?.confirmed = "运行期间校对" }
         try await waitForCloud(studio)
         #expect(studio.song?.cloudRuns?.last?.status == "待更新")
         #expect(studio.song?.marks[0].label == "运行期间校对")
@@ -357,6 +357,37 @@ struct CloudAnalysisTests {
         try await waitForCloud(studio)
         #expect(studio.song?.cloudRuns?.last?.status == "已取消")
         #expect(studio.song?.marks.filter { $0.kind == "insight" }.count == 2)
+    }
+
+    @Test func restoredInsightsFromStaleRunsInvalidateDependentSummaries() throws {
+        let audio = try #require(Bundle.main.url(forResource: "Study", withExtension: "wav"))
+        var song = SongRecord(url: audio, duration: 10)
+        let range = AnalysisRange(start: 0, end: 10)
+        let source = CloudRun(task: .interpretation, provider: "fixture", model: "fixture", range: range,
+                              inputRevision: 0, inputFingerprint: try song.cloudInputFingerprint(in: range), status: "待更新")
+        let origin = SuggestionOrigin(runID: source.id, provider: "fixture", model: "fixture", evidenceIDs: [], uncertainty: "")
+        let restored = Mark(kind: "insight", start: 1, end: 2, source: "fixture",
+                            fields: ["label": ReviewedText(confirmed: "保留校对", origin: origin),
+                                     "content": ReviewedText(suggested: "待核对", origin: origin)])
+        song.marks.append(restored)
+        // Earlier summaries name input marks only. Their fingerprints must already
+        // reflect stale suggestions even when undo restored the original fields.
+        let options = CloudTaskOptions(inputInsightIDs: [restored.id])
+        let summary = CloudRun(task: .overview, provider: "fixture", model: "fixture", range: range, inputRevision: 0,
+                               inputFingerprint: try song.cloudInputFingerprint(in: range, options: options),
+                               status: "完成", options: options)
+        var summaryOrigin = origin
+        summaryOrigin.runID = summary.id
+        song.marks.append(Mark(kind: "insight", start: 1, end: 2, source: "fixture",
+                               fields: ["label": ReviewedText(suggested: "汇总", origin: summaryOrigin)]))
+        song.cloudRuns = [source, summary]
+        #expect(song.currentInsightIDs(in: [range]) == [restored.id])
+        song.reconcileCloudResults()
+        #expect(song.cloudRuns?.map(\.status) == ["待更新", "待更新"])
+        #expect(song.marks.last?.fields["label"]?.value == nil)
+        #expect(song.currentInsightIDs(in: [range]) == [restored.id])
+        let reviewed = try #require(song.marks.first { $0.id == restored.id })
+        #expect(reviewed.label == "保留校对" && reviewed.fields["content"]?.value == nil)
     }
 
     @Test func batchWorkflowResumesPartialResultsAndTracksDependencies() async throws {
@@ -387,7 +418,7 @@ struct CloudAnalysisTests {
         studio.startCloudBatch(connectionID: connection.id, summaryConnectionID: connection.id, plan: plan)
         try await waitForCloud(studio)
         #expect(requestCount(fixture) == 5 && studio.song?.cloudBatches?.last?.submittedRequests == 0)
-        studio.edit { $0.marks[0].fields["content"] = ReviewedText(hint: "重新核对") }
+        await studio.edit { $0.marks[0].fields["content"] = ReviewedText(hint: "重新核对") }
         #expect(studio.song?.cloudRuns?.first { $0.id == summary.id }?.status == "待更新")
         #expect(studio.song?.cloudBatches?.last?.status == "待更新")
         let slow = fixture.connection(path: "/slow/v1")
@@ -407,7 +438,7 @@ struct CloudAnalysisTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         try #require(requestCount(fixture) == beforeEdit + 2)
-        studio.edit { $0.marks.append(.manual("note", from: 0.2, to: 0.4, label: "修改已分析的第一段")) }
+        await studio.edit { $0.marks.append(.manual("note", from: 0.2, to: 0.4, label: "修改已分析的第一段")) }
         try Data().write(to: fixture.root.appendingPathComponent("release-second"))
         try await waitForCloud(studio)
         #expect(studio.song?.cloudBatches?.last?.status == "部分完成")
@@ -576,7 +607,7 @@ struct CloudAnalysisTests {
         let original = try fixture.song(seconds: 2)
         let file = URL(fileURLWithPath: original.path)
         try initial.open(file)
-        initial.edit { $0.marks.append(.manual("note", from: 1, to: 1.5, label: "保留旧录音的标注")) }
+        await initial.edit { $0.marks.append(.manual("note", from: 1, to: 1.5, label: "保留旧录音的标注")) }
         let connection = fixture.connection()
         try initial.externalModels.save(connection, newKey: "fixture-key")
         try initial.externalModels.recordVerification(connection, task: .audio)

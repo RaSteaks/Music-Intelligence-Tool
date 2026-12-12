@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var pan = 0.0
     @State private var tab = "section"
     @State private var catalogFilter = CatalogFilter.all
+    @State private var catalogCache = CatalogCache()
     @State private var inspector = true
     @State private var showStatus = false
     @State private var sheet: WorkspaceSheet?
@@ -48,8 +49,8 @@ struct ContentView: View {
                 if let song = studio.song { VersionComparisonSheet(studio: studio, song: song, sameSong: sameSong) }
             case .cloud(let compare):
                 CloudAnalysisSheet(studio: studio, compare: compare)
-            case .delivery(let song):
-                HandoffSheet(studio: studio, song: song, onCopy: { copyForAgent(song) }, onExported: {
+            case .delivery(let song, let catalog):
+                HandoffSheet(studio: studio, song: song, catalog: catalog, onCopy: { copyForAgent(song) }, onExported: {
                     confirm("已导出 " + $0.lastPathComponent)
                 })
             }
@@ -98,8 +99,9 @@ struct ContentView: View {
     // MARK: Workspace
 
     private func workspace(_ song: SongRecord) -> some View {
-        NavigationSplitView {
-            CatalogSidebar(studio: studio, song: song, tab: $tab, filter: $catalogFilter, onCategory: openCategory,
+        let catalog = catalogCache.index(for: song)
+        return NavigationSplitView {
+            CatalogSidebar(studio: studio, song: song, catalog: catalog, tab: $tab, filter: $catalogFilter, onCategory: openCategory,
                            onSelect: selectForReview, onAnalyze: { prepareAnalysis([$0], title: $0.title, wholeTrack: $0 == .lyrics) },
                            onCloud: openCloud, onAdd: add)
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
@@ -122,7 +124,7 @@ struct ContentView: View {
                 }
                 if let result = studio.lastAnalysisResult, result.id != dismissedAnalysisResult {
                     Divider()
-                    AnalysisOutcomeBar(result: result, categories: resultCategories(result, song: song), onView: { category in
+                    AnalysisOutcomeBar(result: result, categories: resultCategories(result, catalog: catalog), onView: { category in
                         openCategory(category.id)
                         if result.jobs.contains(.alignment) { studio.visibleKinds.insert("word") }
                     }, onDetails: { showStatus = true }, onClose: { dismissedAnalysisResult = result.id })
@@ -134,7 +136,7 @@ struct ContentView: View {
             .inspector(isPresented: $inspector) {
                 Group {
                     if let row = studio.row {
-                        ReviewInspector(studio: studio, song: song, row: row, items: reviewItems(for: row, song: song),
+                        ReviewInspector(studio: studio, song: song, catalog: catalog, row: row, tab: tab,
                                         filter: catalogFilter, autoAudition: $autoAudition, onSelect: selectForReview, onPending: { pending in
                             if !catalogFilter.includes(pending) { catalogFilter = .pending }
                             selectForReview(pending)
@@ -318,7 +320,7 @@ struct ContentView: View {
                     .help("预览记录、导出 JSON，或交给 AI 助手")
                 }
                 Button("撤销", systemImage: "arrow.uturn.backward") {
-                    if studio.undo() { confirm("已撤销上一步编辑") }
+                    Task { if await studio.undo() { confirm("已撤销上一步编辑") } }
                 }
                 .disabled(!studio.canUndo)
                 .keyboardShortcut("z")
@@ -341,7 +343,7 @@ struct ContentView: View {
                          cloudFinished: {
                              if studio.notice != nil {
                                  confirm("查看外部分析状态", warning: true, action: .status)
-                             } else if let song = studio.song, !CatalogCategory.items("insight", in: song).isEmpty {
+                             } else if let song = studio.song, !catalogCache.index(for: song).items("insight").isEmpty {
                                  confirm("查看解读", action: .category("insight"))
                              } else {
                                  confirm("查看外部分析状态", action: .status)
@@ -383,7 +385,9 @@ struct ContentView: View {
             studyStep = .annotate(id)
         case .annotate(let id):
             guard let section = song.sections.first(where: { $0.id == id }) else { studyStep = .locate; return }
-            if studio.add("note", in: section.timeRange, label: "听过这段") {
+            Task {
+                guard await studio.add("note", in: section.timeRange, label: "听过这段"),
+                      studio.song?.trackID == song.trackID, studyStep == step else { return }
                 if studio.playing { studio.togglePlayback() }
                 studyStep = .finished
             }
@@ -398,11 +402,11 @@ struct ContentView: View {
                                           duration: song.duration, startsWithWholeTrack: wholeTrack))
     }
 
-    private func resultCategories(_ result: LocalAnalysisResult, song: SongRecord) -> [CatalogCategory] {
+    private func resultCategories(_ result: LocalAnalysisResult, catalog: CatalogIndex) -> [CatalogCategory] {
         CatalogCategory.all.filter { category in
             let completed = category.job.map { result.states[$0] == "完成" } ?? false
             return (completed || (category.id == "lyric" && result.states[.alignment] == "完成"))
-                && !CatalogCategory.items(category.id, in: song).isEmpty
+                && !catalog.items(category.id).isEmpty
         }
     }
 
@@ -411,20 +415,24 @@ struct ContentView: View {
     }
 
     private func openHandoff() {
-        if let song = studio.song { sheet = .delivery(song) }
+        Task {
+            await studio.waitForPendingWrites()
+            if let song = studio.song { sheet = .delivery(song, catalogCache.index(for: song)) }
+        }
     }
 
     private func openCategory(_ category: String) {
         guard let song = studio.song else { return }
         if tab != category { catalogFilter = .all }
         tab = category
-        if let selected = studio.selected, !CatalogCategory.items(category, in: song).contains(where: { $0.id == selected }) {
+        if let selected = studio.selected, catalogCache.index(for: song).position(selected, in: category) == nil {
             studio.deselect()
         }
     }
 
     private func selectForReview(_ mark: Mark) {
-        guard let current = studio.song?.marks.first(where: { $0.id == mark.id }) else { return }
+        guard let song = studio.song,
+              let current = catalogCache.index(for: song).item(mark.id, in: tab) ?? song.marks.first(where: { $0.id == mark.id }) else { return }
         studio.select(current)
         inspector = true
         if autoAudition { studio.audition(current.timeRange) }
@@ -440,23 +448,21 @@ struct ContentView: View {
         if scrollable > 0, !(start...(start + span)).contains(row.start) {
             pan = min(1, max(0, (row.start - span * 0.15) / scrollable))
         }
-        if CatalogCategory.items(tab, in: song).contains(where: { $0.id == row.id }) {
+        let catalog = catalogCache.index(for: song)
+        if catalog.position(row.id, in: tab) != nil {
             if !catalogFilter.includes(row) { catalogFilter = .all }
             return
         }
         if let match = CatalogCategory.all.first(where: { category in
-            category.id != "models" && CatalogCategory.items(category.id, in: song).contains { $0.id == row.id }
+            category.id != "models" && catalog.position(row.id, in: category.id) != nil
         }) { tab = match.id; catalogFilter = .all }
     }
-    private func reviewItems(for row: Mark, song: SongRecord) -> [Mark] {
-        let items = CatalogCategory.items(tab, in: song)
-        if items.contains(where: { $0.id == row.id }) { return items }
-        return song.marks.filter { $0.kind == row.kind }.sorted { $0.start < $1.start }
-    }
     private func add(_ kind: String) {
-        guard studio.add(kind) else { return }
-        showManualHint = false
-        openCategory(kind)
+        Task {
+            guard await studio.add(kind), studio.row?.kind == kind else { return }
+            showManualHint = false
+            openCategory(kind)
+        }
     }
     private func copyForAgent(_ song: SongRecord) -> Bool {
         do {
@@ -477,14 +483,16 @@ struct ContentView: View {
         return false
     }
     private func resize(id: String, start: Bool, time: Double) {
-        studio.edit { doc in
-            guard let i = doc.marks.firstIndex(where: { $0.id == id }) else { return }
-            let row = doc.marks[i]
-            if row.kind == "section" { doc.moveBoundary(left:id,to:time) }
-            else if row.kind == "lyric" {
-                if start && time < row.end { doc.marks[i].start=time; doc.marks[i].startConfirmed=true }
-                if !start && time > row.start { doc.marks[i].end=time; doc.marks[i].endConfirmed=true }
-                doc.invalidateWords(from:min(time,row.start),to:max(time,row.end))
+        Task {
+            await studio.edit { doc in
+                guard let i = doc.marks.firstIndex(where: { $0.id == id }) else { return }
+                let row = doc.marks[i]
+                if row.kind == "section" { doc.moveBoundary(left:id,to:time) }
+                else if row.kind == "lyric" {
+                    if start && time < row.end { doc.marks[i].start=time; doc.marks[i].startConfirmed=true }
+                    if !start && time > row.start { doc.marks[i].end=time; doc.marks[i].endConfirmed=true }
+                    doc.invalidateWords(from:min(time,row.start),to:max(time,row.end))
+                }
             }
         }
     }
@@ -551,14 +559,14 @@ private enum WorkspaceSheet: Identifiable {
     case cloud(compare: Bool)
     case versions(Bool)
     // Hold the revision with the presentation, including while an analysis saves newer results.
-    case delivery(SongRecord)
+    case delivery(SongRecord, CatalogIndex)
 
     var id: String {
         switch self {
         case .versions(let same): same ? "passages" : "versions"
         case .analysis(let request): request.id.uuidString
         case .cloud(let compare): compare ? "comparison" : "cloud"
-        case .delivery(let song): "delivery-\(song.trackID)-\(song.revision)"
+        case .delivery(let song, _): "delivery-\(song.trackID)-\(song.revision)"
         }
     }
 }

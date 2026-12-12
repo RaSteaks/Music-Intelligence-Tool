@@ -226,10 +226,20 @@ final class WorkspaceUITests: XCTestCase {
         XCTAssertTrue(handle.waitForExistence(timeout: 3))
         handle.doubleClick()
         let automaticY = handle.frame.midY
-        let grip = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: -60)))
+        // The handle moves with the pointer. Resolve its current center before each drag,
+        // then keep both coordinates fixed relative to the window throughout the gesture.
+        func dragHandle(by dy: CGFloat) {
+            let window = app.windows.firstMatch
+            let frame = handle.frame
+            let origin = window.frame.origin
+            let grip = window.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.midX - origin.x, dy: frame.midY - origin.y))
+            grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: dy)),
+                       withVelocity: .slow, thenHoldForDuration: 0.1)
+        }
+        dragHandle(by: -60)
         XCTAssertEqual(handle.frame.midY, automaticY - 60, accuracy: 4)
-        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: 25)))
+        dragHandle(by: 25)
         XCTAssertEqual(handle.frame.midY, automaticY - 35, accuracy: 4)
         XCTAssertEqual(app.staticTexts["playheadTime"].value as? String, secondTime)
         XCTAssertEqual(points.value as? String, "入 \(firstExit)   出 \(secondTime)")
@@ -303,8 +313,14 @@ final class WorkspaceUITests: XCTestCase {
     }
 
     @MainActor private func reveal(_ element: XCUIElement, in scrollView: XCUIElement) {
-        for delta: CGFloat in [-280, 280] {
-            for _ in 0..<3 where !element.isHittable {
+        // A compact sidebar can be shorter than a 280-point scroll. Overlap successive
+        // viewports so a middle row cannot jump from below the list to above it.
+        let viewport = scrollView.frame
+        let step = viewport.height / 2
+        let first = element.frame.midY < viewport.midY ? step : -step
+        for delta in [first, -first] {
+            for _ in 0..<8 {
+                if element.isHittable { break }
                 scrollView.scroll(byDeltaX: 0, deltaY: delta)
             }
         }

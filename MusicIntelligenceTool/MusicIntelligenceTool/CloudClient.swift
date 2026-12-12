@@ -74,6 +74,19 @@ struct CloudClient {
         return try decode(data, style: style, context: context, task: task)
     }
 
+    // Hash and encode attachment bytes away from the player and cursor updates.
+    // Keep these steps separate so a cache hit avoids building a Base64 request.
+    @concurrent static func audioFingerprint(_ clips: [CloudAudioAttachment]) async -> String {
+        let keys = clips.map { $0.reference.id + ":" + SongRecord.digest($0.data) }
+        return SongRecord.digest(Data(keys.joined(separator: "|").utf8))
+    }
+
+    @concurrent func prepareRequest(connection: ModelConnection, key: String, context: CloudContext, task: CloudTaskKind,
+                                    attachments: [CloudAudioAttachment]) async throws -> URLRequest {
+        try Task.checkCancellation()
+        return try makeRequest(connection: connection, key: key, context: context, task: task, attachments: attachments)
+    }
+
     func makeRequest(connection: ModelConnection, key: String, context: CloudContext, task: CloudTaskKind,
                      audio: Data? = nil, attachments: [CloudAudioAttachment] = []) throws -> URLRequest {
         try connection.validate()

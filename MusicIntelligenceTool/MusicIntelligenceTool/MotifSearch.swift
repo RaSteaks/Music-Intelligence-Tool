@@ -103,11 +103,11 @@ extension Studio {
         guard let snapshot = song else { return }
         do {
             let matches = try await Task.detached(priority: .userInitiated) { try snapshot.motifMatches(in: range) }.value
-            guard let current = song, snapshot.trackID == current.trackID,
-                  snapshot.marks.filter({ $0.kind == "melody_note" }) == current.marks.filter({ $0.kind == "melody_note" }) else {
-                notice = "旋律输入已更改，请重新检索。"; return
-            }
-            guard edit({ doc in
+            guard await edit({ doc in
+                guard snapshot.trackID == doc.trackID,
+                      snapshot.marks.filter({ $0.kind == "melody_note" }) == doc.marks.filter({ $0.kind == "melody_note" }) else {
+                    throw StudioError.message("旋律输入已更改，请重新检索。")
+                }
                 doc.marks.removeAll { $0.kind == "motif_hit" && !$0.reviewed && $0.metrics["reference_start_s"] == range.lowerBound && $0.metrics["reference_end_s"] == range.upperBound }
                 let retained = Set(doc.marks.filter { $0.kind == "motif_hit" }.map(\.id))
                 doc.marks.append(contentsOf: matches.filter { !retained.contains($0.id) })

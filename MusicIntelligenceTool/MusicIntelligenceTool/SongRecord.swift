@@ -351,20 +351,24 @@ struct SongRecord: Codable {
 
     mutating func apply(_ result: JobResult, job: AnalysisJob, range: Range<Double>) {
         let full = range.lowerBound == 0 && range.upperBound >= duration
-        let keepSections = sections.contains(where: \.reviewed)
+        let keepSections = marks.contains { $0.kind == "section" && $0.reviewed }
         // A late result only owns its module and interval. Reviewed fields retain their originals.
         let lyrics = job == .alignment ? marks.filter { $0.kind == "lyric" } : []
         // WhisperX only processes complete lines. A selection can cut across a neighbouring lyric.
         let partialLines = Set(lyrics.filter { $0.overlaps(range) && ($0.start < range.lowerBound || $0.end > range.upperBound) }.map(\.id))
+        let kinds = job.kinds
         let existing = marks.filter { row in
-            guard job.kinds.contains(row.kind), row.measuredIn(range) else { return false }
+            guard kinds.contains(row.kind), row.measuredIn(range) else { return false }
             if row.kind == "word", !partialLines.isEmpty, let owner = row.owningLyricID(in: lyrics) { return !partialLines.contains(owner) }
             return true
         }
         let existingIDs = Set(existing.map(\.id))
+        // Preserve first-match order for overlapping reviews without rescanning thousands
+        // of unreviewed pitch frames for every incoming frame on a melody rerun.
+        let reviews = Dictionary(grouping: existing.lazy.filter(\.reviewed), by: \.kind)
         let wordPredecessors = job == .alignment ? alignedWordPredecessors(for: result.marks, replacing: existing, lyrics: lyrics) : [:]
         let refreshable = [AnalysisJob.events, .rhythm, .harmony, .repetition, .melody, .emotion, .groove].contains(job)
-        let oldRhythmBeats = marks.filter { $0.kind == "rhythm_beat" }.map(\.start)
+        let oldRhythmBeats = job == .rhythm ? marks.filter { $0.kind == "rhythm_beat" }.map(\.start) : []
         let previousActivity = job == .events ? melodyVocalActivity : []
         // Constant interval candidates can retain their unanalysed portions.
         // Whole-range summaries and phrases cannot be trimmed this way.
@@ -404,8 +408,7 @@ struct SongRecord: Codable {
             if job == .emotion { row.describeMusic2EmoWindow() }
             if job == .harmony && !full && row.kind == "key" { row.kind = "key_region" }
             if row.kind == "section" && (keepSections || !full) { continue }
-            if let old = existing.first(where: { old in
-                guard old.reviewed, old.kind == row.kind else { return false }
+            if let old = reviews[row.kind]?.first(where: { old in
                 if row.kind == "groove_hit" {
                     // Coincident hits are points with zero length, so interval overlap alone cannot refresh them.
                     return old.metrics["drum_s"] == row.metrics["drum_s"] && old.metrics["bass_s"] == row.metrics["bass_s"]
@@ -566,13 +569,43 @@ struct SongRecord: Codable {
         """
     }
 
-    mutating func save(in root: URL) throws {
+    @concurrent func saved(in root: URL, previous: SongRecord?) async throws -> SongRecord {
+        var record = self
+        try record.save(in: root, previous: previous)
+        return record
+    }
+
+    mutating func save(in root: URL, previous: SongRecord? = nil) throws {
         let dir = root.appendingPathComponent(trackID)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var next = self
         if next.schemaVersion < 7 { next.migrateLegacyKeyRegions() }
-        next.refreshMusicalDetails()
+        // Status-only saves share the marks array. Section and note edits also leave
+        // the inputs of the musical relationships unchanged. Fall back to a full
+        // rebuild for insertions, removals, migrations or any other changed input.
+        var editedSections: Set<String>?
+        if let previous, previous.sectionAnalyses != nil, previous.schemaVersion == next.schemaVersion,
+           previous.marks.count == next.marks.count {
+            editedSections = []
+            if previous.marks != next.marks {
+                for (old, new) in zip(previous.marks, next.marks) where old != new {
+                    guard old.kind == new.kind, old.kind == "section" || old.kind == "note" else {
+                        editedSections = nil
+                        break
+                    }
+                    if new.kind == "section" { editedSections?.insert(new.id) }
+                }
+            }
+        }
+        if editedSections == nil { next.refreshMusicalDetails() }
+        let beforeReconciliation = next.marks
         next.reconcileCloudResults()
+        if next.marks != beforeReconciliation {
+            // A newly stale insight can also remove evidence from an emotion turn.
+            let reconciled = next.marks
+            next.refreshMusicalDetails()
+            if next.marks != reconciled { next.reconcileCloudResults() }
+        }
         if let entries = next.versionComparisons {
             next.versionComparisons = entries.map { entry in
                 var checked = entry
@@ -582,9 +615,15 @@ struct SongRecord: Codable {
                 return checked
             }
         }
-        // Rebuild after stale-result reconciliation, in the same atomic write
-        // as the marks. Moving a boundary or deleting a finding updates its links.
-        next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { ($0.id, next.analysis(for: $0)) })
+        // A newly stale insight or changed event coverage can affect any section.
+        if let editedSections, let previous, next.marks == marks, next.coverage?["events"] == previous.coverage?["events"] {
+            next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { section in
+                let cached = editedSections.contains(section.id) ? nil : previous.sectionAnalyses?[section.id]
+                return (section.id, cached ?? next.analysis(for: section))
+            })
+        } else {
+            next.sectionAnalyses = Dictionary(uniqueKeysWithValues: next.sections.map { ($0.id, next.analysis(for: $0)) })
+        }
         next.wholeSongAnalyses = next.listeningAnalyses()
         next.schemaVersion = max(next.schemaVersion, Self.currentSchemaVersion)
         next.revision += 1

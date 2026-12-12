@@ -17,9 +17,11 @@ struct MusicalDetailCard: View {
             Menu("歌词情感 · " + (row.fields["lyric_polarity"]?.confirmed ?? "待标")) {
                 ForEach(["偏明朗","偏低沉","中性","不确定"], id: \.self) { polarity in
                     Button(polarity) {
-                        studio.edit { doc in
-                            if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
-                                doc.marks[i].fields["lyric_polarity"] = ReviewedText(confirmed: polarity)
+                        Task {
+                            await studio.edit { doc in
+                                if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
+                                    doc.marks[i].fields["lyric_polarity"] = ReviewedText(confirmed: polarity)
+                                }
                             }
                         }
                     }
@@ -43,7 +45,7 @@ struct MusicalDetailCard: View {
         case "melody_phrase", "melody_note", "melody_motif", "repetition":
             Button("找相似乐句") { Task { await studio.findMotif(in: studio.selection ?? row.timeRange) } }
         case "motif_hit":
-            Button("把这个片段标为记忆点") { _ = studio.add("note", in: row.timeRange, label: "记忆点") }
+            Button("把这个片段标为记忆点") { Task { await studio.add("note", in: row.timeRange, label: "记忆点") } }
         case "section":
             DisclosureGroup("听转折") {
                 let turns = song.marks.filter { $0.kind == "emotion_turn" && $0.overlaps(row.start..<row.end) }
@@ -52,7 +54,8 @@ struct MusicalDetailCard: View {
                     Button("\(clockText(turn.start)) · \(turn.label)") { onSelect(turn); studio.audition(turn.timeRange) }
                 }
                 Button("在播放头标记听到的转折") {
-                    _ = studio.add("note", in: studio.position...studio.position, label: "听感转折")
+                    let t = studio.position
+                    Task { await studio.add("note", in: t...t, label: "听感转折") }
                 }
             }
         case "emotion_turn":
@@ -81,10 +84,12 @@ struct MusicalDetailCard: View {
     }
 
     private func setLanguage(_ code: String?) {
-        studio.edit { doc in
-            guard let i = doc.marks.firstIndex(where: { $0.id == row.id }), doc.marks[i].fields["language"]?.confirmed != code else { return }
-            doc.marks[i].fields["language"] = code.map { ReviewedText(confirmed: $0) }
-            doc.invalidateWords(from: row.start, to: row.end)
+        Task {
+            await studio.edit { doc in
+                guard let i = doc.marks.firstIndex(where: { $0.id == row.id }), doc.marks[i].fields["language"]?.confirmed != code else { return }
+                doc.marks[i].fields["language"] = code.map { ReviewedText(confirmed: $0) }
+                doc.invalidateWords(from: row.start, to: row.end)
+            }
         }
     }
 }
@@ -134,9 +139,11 @@ private struct WordMusicDetail: View {
     }
 
     private func assign(_ note: Mark, to word: String?) {
-        studio.edit { doc in
-            if let i = doc.marks.firstIndex(where: { $0.id == note.id }) {
-                doc.marks[i].fields["word_owner"] = word.map { ReviewedText(confirmed: $0) }
+        Task {
+            await studio.edit { doc in
+                if let i = doc.marks.firstIndex(where: { $0.id == note.id }) {
+                    doc.marks[i].fields["word_owner"] = word.map { ReviewedText(confirmed: $0) }
+                }
             }
         }
     }

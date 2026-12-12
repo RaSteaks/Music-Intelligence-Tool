@@ -110,19 +110,24 @@ struct VersionComparison: Identifiable, Codable, Equatable {
 }
 
 extension Studio {
-    func storeVersion(_ comparison: VersionComparison, owner: String, replacing previousID: String? = nil) -> Bool {
-        guard var doc = song, doc.trackID == owner else { return false }
-        var updated = comparison
-        updated.refreshFiles(owner: doc.path)
-        var entries = doc.versionComparisons ?? []
-        entries.removeAll { $0.id == updated.id || $0.id == previousID }
-        entries.append(updated)
-        doc.versionComparisons = entries
-        do {
-            try doc.save(in: root)
-            song = doc
-            return true
-        } catch { notice = error.localizedDescription; return false }
+    func storeVersion(id: String, owner: String, creating initial: VersionComparison? = nil,
+                      _ change: (inout VersionComparison, SongRecord) throws -> Void) async throws {
+        // A search can finish during a manual save. Apply both to the latest passages
+        // inside the writer so that an older snapshot cannot discard an anchor.
+        try await updateRecord { record in
+            guard record.trackID == owner else { throw StudioError.message("当前歌曲已切换。") }
+            var entries = record.versionComparisons ?? []
+            guard var version = entries.first(where: { $0.id == id }) ?? initial else {
+                throw StudioError.message("对应录音已更改，请重新选择。")
+            }
+            try change(&version, record)
+            entries.removeAll { $0.id == id }
+            guard !entries.contains(where: { $0.id == version.id }) else {
+                throw StudioError.message("这份录音已有单独保存的对应，请从已保存的版本打开。")
+            }
+            entries.append(version)
+            record.versionComparisons = entries
+        }
     }
 }
 

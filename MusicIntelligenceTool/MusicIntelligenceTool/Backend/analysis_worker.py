@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from analysis_support import cut, mark
+from analysis_support import cut, mark, mean_channel_power
 
 
 def acoustic_or_harmony(audio, kind, offset, duration, record=None):
@@ -33,10 +33,7 @@ def acoustic_or_harmony(audio, kind, offset, duration, record=None):
         return {"marks": rows}
     hop = 512
     n_fft = 2048
-    spectrum = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop))**2
-    # Average power rather than waveforms so anti-phase stereo does not vanish.
-    if y.ndim == 2:
-        spectrum = spectrum.mean(axis=0)
+    spectrum = mean_channel_power(y, n_fft=n_fft, hop=hop)
     times = np.arange(0, duration, 1.0)
     onset_envelope = librosa.onset.onset_strength(S=librosa.power_to_db(spectrum), sr=sr, hop_length=hop)
     attacks = librosa.onset.onset_detect(onset_envelope=onset_envelope, sr=sr, hop_length=hop, units="time")

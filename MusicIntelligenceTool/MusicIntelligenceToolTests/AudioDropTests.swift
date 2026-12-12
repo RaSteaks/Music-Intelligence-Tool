@@ -1,9 +1,33 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import MusicIntelligenceTool
 
 @MainActor
 struct AudioDropTests {
+    @Test func waveformPreservesStereoPeaksAcrossReadBoundaries() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 72_000))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try #require(buffer.floatChannelData)
+        for channel in 0..<2 { samples[channel].update(repeating: 0, count: 72_000) }
+        // Three frames per bin. The first read ends between two peaks in the same bin.
+        samples[0][16_383] = -0.75
+        samples[1][16_384] = 0.25
+        samples[1][16_386] = -0.5
+        samples[0][71_999] = 1
+        var settings = format.settings
+        settings[AVLinearPCMIsNonInterleaved] = false
+        try AVAudioFile(forWriting: file, settings: settings).write(from: buffer)
+
+        let peaks = try await Studio.waveform(file)
+        try #require(peaks.count == 24_000)
+        #expect(peaks[5_461] == 0.75 && peaks[5_462] == 0.5 && peaks.last == 1)
+        #expect(peaks.filter { $0 != 0 }.count == 3)
+    }
+
     @Test func emotionWindowsRetainModelEvidenceAndLegacyCorrections() throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -46,7 +70,7 @@ struct AudioDropTests {
         try await waitForWaveform(studio)
         #expect(studio.song?.path == fixture.first.standardizedFileURL.resolvingSymlinksInPath().path)
         #expect(studio.song?.duration ?? 0 > 0)
-        studio.edit { $0.marks[0].fields["label"] = ReviewedText(confirmed: "手工段落") }
+        await studio.edit { $0.marks[0].fields["label"] = ReviewedText(confirmed: "手工段落") }
 
         let reopened = Studio(root: fixture.library)
         #expect(reopened.openDroppedAudio([fixture.first]))

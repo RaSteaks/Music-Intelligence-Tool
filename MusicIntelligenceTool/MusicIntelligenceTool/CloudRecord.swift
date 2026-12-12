@@ -265,6 +265,15 @@ extension SongRecord {
         return (context, data)
     }
 
+    @concurrent func cloudRequestInput(in range: AnalysisRange, options: CloudTaskOptions) async throws -> (CloudContext, String) {
+        let input = try preparedCloudInput(in: range, options: options)
+        return (input.context, try cloudInputFingerprint(data: input.data, options: options))
+    }
+
+    @concurrent func backgroundFingerprint(in range: AnalysisRange, options: CloudTaskOptions) async throws -> String {
+        try cloudInputFingerprint(in: range, options: options)
+    }
+
     func cloudInputFingerprint(in range: AnalysisRange, options: CloudTaskOptions? = nil) throws -> String {
         try cloudInputFingerprint(data: preparedCloudInput(in: range, options: options).data, options: options)
     }
@@ -302,41 +311,52 @@ extension SongRecord {
 
     mutating func reconcileCloudResults() {
         guard var runs = cloudRuns else { return }
+        // Build the index only if a run needs invalidation. Marks keep the same
+        // positions throughout reconciliation, including fields restored by undo.
+        lazy var fieldsByRun: [String: [(mark: Int, field: String)]] = {
+            var fields: [String: [(mark: Int, field: String)]] = [:]
+            for (index, row) in marks.enumerated() {
+                for (field, text) in row.fields {
+                    guard let origin = text.origin, !origin.stale else { continue }
+                    fields[origin.runID, default: []].append((index, field))
+                }
+            }
+            return fields
+        }()
         var currentRunIDs = Set<String>()
-        for index in runs.indices where ["完成", "无可靠结果", "待更新"].contains(runs[index].status) {
-            let current = try? cloudInputFingerprint(in: runs[index].range, options: runs[index].options)
-            // A successful source run may have returned zero marks. Track its
-            // availability explicitly when propagating changes to a later pass.
-            let dependencies = runs[index].options?.inputRunIDs ?? []
-            if current != runs[index].inputFingerprint || !dependencies.allSatisfy(currentRunIDs.contains) {
+        var staleRunIDs = Set<String>()
+        for index in runs.indices {
+            let run = runs[index]
+            if run.hasCurrentResult {
+                // A successful source run may have returned zero marks. Check those
+                // dependencies before encoding and hashing a potentially large context.
+                let dependencies = run.options?.inputRunIDs ?? []
+                if dependencies.allSatisfy(currentRunIDs.contains),
+                   (try? cloudInputFingerprint(in: run.range, options: run.options)) == run.inputFingerprint {
+                    currentRunIDs.insert(run.id)
+                    continue
+                }
                 runs[index].status = "待更新"
             }
-            if runs[index].hasCurrentResult { currentRunIDs.insert(runs[index].id) }
+            guard runs[index].status == "待更新" else { continue }
+            staleRunIDs.insert(run.id)
             // Runs only depend on already-existing findings, so append order is
             // dependency order. Propagate before evaluating a later summary.
-            if runs[index].status == "待更新" {
-                for markIndex in marks.indices {
-                    for field in marks[markIndex].fields.keys where marks[markIndex].fields[field]?.origin?.runID == runs[index].id {
-                        marks[markIndex].fields[field]?.origin?.stale = true
-                    }
-                }
-            }
-        }
-        let stale = Set(runs.filter { $0.status == "待更新" }.map(\.id))
-        for index in marks.indices {
-            for field in marks[index].fields.keys {
-                if let origin = marks[index].fields[field]?.origin, stale.contains(origin.runID) {
-                    marks[index].fields[field]?.origin?.stale = true
-                }
+            for location in fieldsByRun[run.id] ?? [] {
+                marks[location.mark].fields[location.field]?.origin?.stale = true
             }
         }
         cloudRuns = runs
+        guard !staleRunIDs.isEmpty else { return }
         for index in cloudBatches?.indices ?? 0..<0 where cloudBatches?[index].status == "完成" {
-            let dependencies = Set(cloudBatches?[index].runIDs ?? [])
-            if runs.contains(where: { dependencies.contains($0.id) && $0.status == "待更新" }) {
+            if cloudBatches?[index].runIDs.contains(where: staleRunIDs.contains) == true {
                 cloudBatches?[index].status = "待更新"
             }
         }
+    }
+
+    @concurrent mutating func mergeCloudAnswer(_ answer: CloudAnswer, runID: String) async throws {
+        try applyCloud(answer, runID: runID)
     }
 
     mutating func applyCloud(_ answer: CloudAnswer, runID: String) throws {

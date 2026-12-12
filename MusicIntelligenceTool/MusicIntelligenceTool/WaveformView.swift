@@ -296,7 +296,7 @@ final class WaveCanvas: NSView {
     private func refreshCaches(_ i: WaveformView) {
         sections = i.record.sections
         chords = i.record.marks.filter { $0.kind == "chord" && $0.analysisStale != true }
-        sectionSummaries = Dictionary(uniqueKeysWithValues: sections.map { ($0.id, i.record.summary(for: $0)) })
+        sectionSummaries = Dictionary(uniqueKeysWithValues: sections.map { ($0.id, i.record.sectionAnalyses?[$0.id]?.summary ?? i.record.summary(for: $0)) })
         // Sections that share a name share a form letter, so repeats read as A B A B C.
         var letters: [String: String] = [:]
         var byName: [String: String] = [:]

@@ -8,6 +8,7 @@ enum ReviewEditor: Equatable {
 struct ReviewCard: View {
     let studio: Studio
     let song: SongRecord
+    let catalog: CatalogIndex
     let row: Mark
     @Binding var editor: ReviewEditor?
     @Binding var timeDraft: Bool
@@ -15,6 +16,7 @@ struct ReviewCard: View {
     let onSelect: (Mark) -> Void
     @State private var startText = ""
     @State private var endText = ""
+    @State private var savingTimes = false
 
     static let kindTitles: [String: String] = [
         "melody_source": "固定旋律音源", "local_degree": "局部和声级数", "word_music": "字词与音符", "groove_hit": "鼓与贝斯起音",
@@ -52,9 +54,6 @@ struct ReviewCard: View {
     private var editableTimes: Bool {
         ["section", "lyric", "word", "key_region", "emotion_turn", "note", "insight", "event", "melody_note", "repetition"].contains(row.kind)
     }
-    private var hasEmotionWindows: Bool {
-        song.marks.contains { $0.kind == "emotion" && $0.metrics["valence"] != nil && $0.metrics["arousal"] != nil }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -63,17 +62,18 @@ struct ReviewCard: View {
                 HStack {
                     TextField("起点（秒）", text: $startText).accessibilityIdentifier("rangeStart")
                     TextField("终点（秒）", text: $endText).accessibilityIdentifier("rangeEnd")
-                    Button("应用") { applyTimes() }.accessibilityIdentifier("applyRange")
+                    Button("应用") { Task { await applyTimes() } }.accessibilityIdentifier("applyRange")
                 }
+                .disabled(savingTimes)
                 .controlSize(.small)
                 .onExitCommand(perform: loadTimes)
                 if timeDraft {
-                    Button("还原起止时间", action: loadTimes).buttonStyle(.link).font(.caption)
+                    Button("还原起止时间", action: loadTimes).buttonStyle(.link).font(.caption).disabled(savingTimes)
                 }
             }
             if row.kind == "section" {
-                SegmentOverview(song: song, section: row, onSelect: onSelect)
-            } else if let section = song.sections.first(where: { $0.start <= row.start && row.start < $0.end }) {
+                SegmentOverview(song: song, catalog: catalog, section: row, onSelect: onSelect)
+            } else if let section = catalog.items("section").first(where: { $0.start <= row.start && row.start < $0.end }) {
                 Button("查看所属段落", systemImage: "rectangle.split.3x1") { onSelect(section) }
                     .buttonStyle(.link).font(.caption)
             }
@@ -90,8 +90,13 @@ struct ReviewCard: View {
                 FieldRow(studio: studio, row: row, key: key, title: fieldTitle(key), editor: $editor, onAdvance: onAdvance)
             }
             if row.kind == "lyric" { vocalState }
-            if ["emotion", "section"].contains(row.kind), hasEmotionWindows {
-                EmotionCompass(studio: studio, song: song, focus: row.start...row.end)
+            if ["emotion", "section"].contains(row.kind) {
+                let windows = catalog.items("emotion").filter {
+                    $0.kind == "emotion" && $0.metrics["valence"] != nil && $0.metrics["arousal"] != nil
+                }
+                if !windows.isEmpty {
+                    EmotionCompass(studio: studio, windows: windows.filter { $0.analysisStale != true }, focus: row.start...row.end)
+                }
             }
             evidence
             metrics
@@ -156,9 +161,11 @@ struct ReviewCard: View {
             Menu("演唱状态") {
                 ForEach(["已辨认", "纯器乐", "有演唱但听不清"], id: \.self) { state in
                     Button(state) {
-                        studio.edit { doc in
-                            if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
-                                doc.marks[i].fields["vocal_state"] = ReviewedText(confirmed: state)
+                        Task {
+                            await studio.edit { doc in
+                                if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
+                                    doc.marks[i].fields["vocal_state"] = ReviewedText(confirmed: state)
+                                }
                             }
                         }
                     }
@@ -265,17 +272,20 @@ struct ReviewCard: View {
             Divider()
             HStack {
                 if row.kind == "section" || row.kind == "lyric" {
-                    Button("在播放头拆分") { let t = studio.position; studio.edit { $0.split(row.id, at: t) } }
-                    Button("合并下一段") { studio.edit { $0.mergeNext(row.id) } }
+                    Button("在播放头拆分") {
+                        let t = studio.position
+                        Task { await studio.edit { $0.split(row.id, at: t) } }
+                    }
+                    Button("合并下一段") { Task { await studio.edit { $0.mergeNext(row.id) } } }
                 }
                 Spacer()
                 if row.kind == "section" {
-                    Button("删除分段", role: .destructive) { studio.deleteSection(row.id) }
-                        .disabled(song.sections.count < 2)
+                    Button("删除分段", role: .destructive) { Task { await studio.deleteSection(row.id) } }
+                        .disabled(catalog.items("section").count < 2)
                         .help("时间并入前一段；删除首段时并入后一段。至少保留一段。")
                 }
                 if row.kind == "note" {
-                    Button("删除注释", role: .destructive) { studio.deleteMark(row.id) }
+                    Button("删除注释", role: .destructive) { Task { await studio.deleteMark(row.id) } }
                 }
             }
             .controlSize(.small)
@@ -289,7 +299,7 @@ struct ReviewCard: View {
     private func updateTimeDraft() {
         timeDraft = startText != String(format: "%.3f", row.start) || endText != String(format: "%.3f", row.end)
     }
-    private func applyTimes() {
+    private func applyTimes() async {
         guard let a = Double(startText), let b = Double(endText),
               a >= 0, b <= song.duration, row.kind == "note" ? a <= b : a < b else {
             studio.notice = "请输入歌曲时长内的有效起止时间。"; return
@@ -298,8 +308,12 @@ struct ReviewCard: View {
             studio.notice = "第一处关联片段的终点须在下一处开始之前，或与其起点相接。"
             return
         }
-        let saved = studio.edit { doc in
-            guard let i = doc.marks.firstIndex(where: { $0.id == row.id }) else { return }
+        savingTimes = true
+        defer { savingTimes = false }
+        let saved = await studio.edit { doc in
+            guard let i = doc.marks.firstIndex(where: { $0.id == row.id }) else {
+                throw StudioError.message("当前条目已被新结果替换，请重新选择后校对。")
+            }
             if row.kind == "section" {
                 if let previous = doc.sections.last(where: { $0.end == row.start }), a != row.start {
                     doc.moveBoundary(left: previous.id, to: a)
@@ -315,7 +329,7 @@ struct ReviewCard: View {
                 if row.kind == "lyric" { doc.invalidateWords(from: min(a,row.start), to: max(b,row.end)) }
             }
         }
-        if saved, let updated = studio.row {
+        if saved, let updated = studio.row, updated.id == row.id {
             startText = String(format: "%.3f", updated.start)
             endText = String(format: "%.3f", updated.end)
             timeDraft = false
@@ -375,6 +389,7 @@ private struct FieldRow: View {
     let onAdvance: (() -> Void)?
     @State private var draft = ""
     @State private var hintDraft = ""
+    @State private var saving = false
     @FocusState private var focus: Focus?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -394,14 +409,14 @@ private struct FieldRow: View {
                 TextField("校对后的内容", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($focus, equals: .value)
-                    .onSubmit { commit() }
+                    .onSubmit { save(draft, from: .value(key)) }
                     .onExitCommand { editor = nil }
                     .onAppear { focus = .value }
                     .accessibilityIdentifier("reviewValue-\(key)")
                 HStack {
-                    Button("保存") { commit() }.buttonStyle(.borderedProminent)
+                    Button("保存") { save(draft, from: .value(key)) }.buttonStyle(.borderedProminent)
                     if let onAdvance {
-                        Button("保存并下一条") { commit(then: onAdvance) }
+                        Button("保存并下一条") { save(draft, from: .value(key), then: onAdvance) }
                             .accessibilityIdentifier("saveAndNextRecord")
                     }
                     Button("取消") { editor = nil }
@@ -432,6 +447,7 @@ private struct FieldRow: View {
             }
             hint
         }
+        .disabled(saving)
     }
 
     @ViewBuilder private func value(_ state: Provenance) -> some View {
@@ -454,7 +470,7 @@ private struct FieldRow: View {
     private var actions: some View {
         HStack(spacing: 12) {
             if field.suggested != nil, field.confirmed == nil, field.suggestionAvailable {
-                Button("采纳") { confirm(field.suggested ?? "") }
+                Button("采纳") { save(field.suggested ?? "") }
                     .help("把模型建议写成确认值")
             }
             Button(field.confirmed == nil && field.suggested == nil ? "填写" : "修改") {
@@ -463,7 +479,7 @@ private struct FieldRow: View {
             }
             .accessibilityIdentifier("reviewEdit-\(key)")
             if field.suggested != nil, field.confirmed == nil {
-                Button(field.rejected == true ? "恢复建议" : "拒绝") { toggleRejected() }
+                Button(field.rejected == true ? "恢复建议" : "拒绝") { Task { await toggleRejected() } }
             }
             if !field.hasHint && !editingHint {
                 Button("加提示") { hintDraft = ""; editor = .hint(key) }
@@ -480,14 +496,14 @@ private struct FieldRow: View {
                 TextField("给分析的提示", text: $hintDraft, axis: .vertical)
                     .lineLimit(1...4)
                     .focused($focus, equals: .hint)
-                    .onSubmit { saveHint() }
+                    .onSubmit { save(hintDraft, from: .hint(key)) }
                     .onExitCommand { editor = nil }
                     .onAppear { focus = .hint }
             }
             .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("保存提示") { saveHint() }
-                if let onAdvance { Button("保存并下一条") { saveHint(then: onAdvance) } }
+                Button("保存提示") { save(hintDraft, from: .hint(key)) }
+                if let onAdvance { Button("保存并下一条") { save(hintDraft, from: .hint(key), then: onAdvance) } }
                 Button("取消") { editor = nil }
             }
             .controlSize(.small)
@@ -505,35 +521,36 @@ private struct FieldRow: View {
         }
     }
 
-    @discardableResult private func confirm(_ value: String) -> Bool {
-        studio.edit { doc in
-            guard let i = doc.marks.firstIndex(where: { $0.id == row.id }) else { return }
-            doc.marks[i].fields[key, default: ReviewedText()].confirmed = value
-            if row.kind == "lyric" && key == "label" { doc.invalidateWords(from: row.start, to: row.end) }
+    private func save(_ value: String, from draftEditor: ReviewEditor? = nil, then advance: (() -> Void)? = nil) {
+        guard !saving, editor == draftEditor else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            let saved = await studio.edit { doc in
+                guard let i = doc.marks.firstIndex(where: { $0.id == row.id }) else {
+                    throw StudioError.message("当前条目已被新结果替换，请重新选择后校对。")
+                }
+                if draftEditor == .hint(key) {
+                    let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    doc.marks[i].fields[key, default: ReviewedText()].hint = text.isEmpty ? nil : text
+                } else {
+                    doc.marks[i].fields[key, default: ReviewedText()].confirmed = value
+                    if row.kind == "lyric" && key == "label" { doc.invalidateWords(from: row.start, to: row.end) }
+                }
+            }
+            // A background save can finish after the user has moved to a different record.
+            guard saved, studio.row?.id == row.id, editor == draftEditor else { return }
+            editor = nil
+            advance?()
         }
     }
-    private func commit(then advance: (() -> Void)? = nil) {
-        guard confirm(draft) else { return }
-        editor = nil
-        advance?()
-    }
-    private func toggleRejected() {
+    private func toggleRejected() async {
         let rejected = field.rejected == true
-        studio.edit { doc in
+        await studio.edit { doc in
             if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
                 doc.marks[i].fields[key, default: ReviewedText()].rejected = !rejected
             }
         }
-    }
-    private func saveHint(then advance: (() -> Void)? = nil) {
-        let text = hintDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard studio.edit({ doc in
-            if let i = doc.marks.firstIndex(where: { $0.id == row.id }) {
-                doc.marks[i].fields[key, default: ReviewedText()].hint = text.isEmpty ? nil : text
-            }
-        }) else { return }
-        editor = nil
-        advance?()
     }
 }
 
@@ -541,23 +558,14 @@ private struct FieldRow: View {
 /// those inside the selected range are solid and the window under the playhead is ringed.
 struct EmotionCompass: View {
     let studio: Studio
-    let song: SongRecord
+    let windows: [Mark]
     let focus: ClosedRange<Double>
 
     var body: some View {
-        let windows = song.marks.filter {
-            $0.kind == "emotion" && $0.analysisStale != true && $0.metrics["valence"] != nil && $0.metrics["arousal"] != nil
-        }.sorted { $0.start < $1.start }
-        let cursor = studio.cursor
         VStack(alignment: .leading, spacing: 4) {
             Text("情绪罗盘").font(.caption).foregroundStyle(.secondary)
             Canvas { context, size in
                 let plot = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
-                func point(_ row: Mark) -> CGPoint {
-                    let v = (min(9, max(1, row.metrics["valence"] ?? 5)) - 1) / 8
-                    let a = (min(9, max(1, row.metrics["arousal"] ?? 5)) - 1) / 8
-                    return CGPoint(x: plot.minX + plot.width * v, y: plot.maxY - plot.height * a)
-                }
                 context.stroke(Path(roundedRect: plot, cornerRadius: 4), with: .color(Tone.rule.color))
                 var cross = Path()
                 cross.move(to: CGPoint(x: plot.midX, y: plot.minY)); cross.addLine(to: CGPoint(x: plot.midX, y: plot.maxY))
@@ -569,21 +577,19 @@ struct EmotionCompass: View {
                              at: CGPoint(x: plot.midX + 4, y: plot.maxY - 3), anchor: .bottomLeading)
                 var trail = Path()
                 for (n, row) in windows.enumerated() {
-                    if n == 0 { trail.move(to: point(row)) } else { trail.addLine(to: point(row)) }
+                    let p = Self.point(row, in: plot)
+                    if n == 0 { trail.move(to: p) } else { trail.addLine(to: p) }
                 }
                 context.stroke(trail, with: .color(Tone.machine.color.opacity(0.35)), lineWidth: 1)
                 for row in windows {
-                    let p = point(row)
+                    let p = Self.point(row, in: plot)
                     let inside = row.end > focus.lowerBound && row.start < focus.upperBound
                     let r: CGFloat = inside ? 3 : 2
                     context.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)),
                                  with: .color(Tone.machine.color.opacity(inside ? 1 : 0.35)))
-                    if row.start <= cursor && cursor < row.end {
-                        context.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)),
-                                       with: .color(Tone.ink.color), lineWidth: 1.5)
-                    }
                 }
             }
+            .overlay { Playhead(studio: studio, windows: windows) }
             .aspectRatio(1, contentMode: .fit)
             .frame(maxWidth: 220)
             HStack {
@@ -595,6 +601,30 @@ struct EmotionCompass: View {
         .accessibilityElement()
         .accessibilityLabel("情绪罗盘")
         .accessibilityValue(summary(windows))
+    }
+
+    private static func point(_ row: Mark, in plot: CGRect) -> CGPoint {
+        let v = (min(9, max(1, row.metrics["valence"] ?? 5)) - 1) / 8
+        let a = (min(9, max(1, row.metrics["arousal"] ?? 5)) - 1) / 8
+        return CGPoint(x: plot.minX + plot.width * v, y: plot.maxY - plot.height * a)
+    }
+
+    /// Only the moving rings observe playback. Reviewed windows can overlap.
+    private struct Playhead: View {
+        let studio: Studio
+        let windows: [Mark]
+
+        var body: some View {
+            let cursor = studio.cursor
+            Canvas { context, size in
+                let plot = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
+                for row in windows where row.start <= cursor && cursor < row.end {
+                    let p = EmotionCompass.point(row, in: plot)
+                    context.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10)),
+                                   with: .color(Tone.ink.color), lineWidth: 1.5)
+                }
+            }
+        }
     }
 
     private func summary(_ windows: [Mark]) -> String {

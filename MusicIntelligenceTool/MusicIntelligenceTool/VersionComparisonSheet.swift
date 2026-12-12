@@ -16,6 +16,7 @@ struct VersionComparisonSheet: View {
     @State private var bSections: [Mark] = []
     @State private var differences: [PassageDifference] = []
     @State private var message: String?
+    @State private var updating = false
     @State private var editingID: String?
     @State private var anchorID: String?
     @State private var anchorA = 0.0
@@ -61,7 +62,9 @@ struct VersionComparisonSheet: View {
                         if let versions = owner.versionComparisons, versions.contains(where: { $0.trackID != ownerID }) {
                             Menu("已保存的版本") {
                                 ForEach(versions.filter { $0.trackID != ownerID }) { version in
-                                    Button(URL(fileURLWithPath: version.path).lastPathComponent) { selectVersion(version) }
+                                    Button(URL(fileURLWithPath: version.path).lastPathComponent) {
+                                        perform { try await selectVersion(version) }
+                                    }
                                 }
                             }
                         }
@@ -82,7 +85,9 @@ struct VersionComparisonSheet: View {
                     }.font(.caption)
                 }
                 HStack {
-                    Button(editingID == nil ? "保存人工对应" : "保存区间修改") { addPassage() }.disabled((kind != "b" && !validA) || (kind != "a" && !validB))
+                    Button(editingID == nil ? "保存人工对应" : "保存区间修改") {
+                        perform { try await addPassage() }
+                    }.disabled((kind != "b" && !validA) || (kind != "a" && !validB))
                     if process == nil {
                         Button("在 B 中找相似片段") { search(item) }.disabled(!validA || kind != "pair")
                     } else { ProgressView().controlSize(.small); Button("取消查找") { cancelSearch() } }
@@ -92,7 +97,9 @@ struct VersionComparisonSheet: View {
                         ForEach(differences) { finding in differenceRow(finding) }
                     }
                     .task(id: "\(owner.revision)/\(aStart)/\(aEnd)/\(bStart)/\(bEnd)") {
-                        differences = owner.passageDifferences(AnalysisRange(start:aStart,end:aEnd), AnalysisRange(start:bStart,end:bEnd))
+                        let a = AnalysisRange(start: aStart, end: aEnd), b = AnalysisRange(start: bStart, end: bEnd)
+                        let findings = await Task.detached(priority: .userInitiated) { owner.passageDifferences(a, b) }.value
+                        if !Task.isCancelled { differences = findings }
                     }
                 }
                 Divider()
@@ -106,11 +113,12 @@ struct VersionComparisonSheet: View {
             } else { Spacer() }
             if let message { Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
         }
+        .disabled(updating)
         .padding(20).frame(minWidth: 570, idealWidth: 660, minHeight: 480, idealHeight: 540)
         .onAppear {
             if studio.playing { studio.togglePlayback() }
-            if sameSong, let owner { load(URL(fileURLWithPath: owner.path)) }
-            else if let comparison { selectVersion(comparison) }
+            if sameSong, let owner { perform { try await load(URL(fileURLWithPath: owner.path)) } }
+            else if let comparison { perform { try await selectVersion(comparison) } }
         }
         .onDisappear { cancelSearch(); stopPreview() }
         .onReceive(timer) { _ in
@@ -120,6 +128,16 @@ struct VersionComparisonSheet: View {
                 preview.play()
             }
             playhead = preview.currentTime
+        }
+    }
+
+    private func perform(_ action: @escaping () async throws -> Void) {
+        guard !updating else { return }
+        updating = true
+        Task {
+            defer { updating = false }
+            do { try await action() }
+            catch { message = error.localizedDescription }
         }
     }
 
@@ -186,19 +204,23 @@ struct VersionComparisonSheet: View {
                 }.fixedSize()
                 if !passage.confirmed || passage.stale {
                     Button("确认") {
-                        var updated = item
-                        if let i = updated.passages.firstIndex(where: { $0.id == passage.id }) {
-                            updated.passages[i].confirm(a: passage.a, b: passage.b,
-                                                        sectionA: passage.stale ? nil : passage.sectionA,
-                                                        sectionB: passage.stale ? nil : passage.sectionB)
-                            _ = studio.storeVersion(updated, owner: ownerID)
+                        perform {
+                            try await studio.storeVersion(id: item.id, owner: ownerID) { version, _ in
+                                guard let i = version.passages.firstIndex(where: { $0.id == passage.id }) else { return }
+                                let current = version.passages[i]
+                                version.passages[i].confirm(a: current.a, b: current.b,
+                                                            sectionA: current.stale ? nil : current.sectionA,
+                                                            sectionB: current.stale ? nil : current.sectionB)
+                            }
                         }
                     }
                 }
                 Button("移除") {
-                    var updated = item
-                    updated.passages.removeAll { $0.id == passage.id }
-                    _ = studio.storeVersion(updated, owner: ownerID)
+                    perform {
+                        try await studio.storeVersion(id: item.id, owner: ownerID) { version, _ in
+                            version.passages.removeAll { $0.id == passage.id }
+                        }
+                    }
                 }
             }.controlSize(.small)
             if anchorID == passage.id { anchorEditor(for: passage, in: item) }
@@ -228,11 +250,16 @@ struct VersionComparisonSheet: View {
                 guard zip(manual,manual.dropFirst()).allSatisfy({ $0.0.b < $0.1.b }) else {
                     message = "同步点需要在两个版本中保持相同顺序。"; return
                 }
-                var updated = item
-                guard let i = updated.passages.firstIndex(where: { $0.id == passage.id }) else { return }
-                updated.passages[i].anchors = manual
-                updated.passages[i].confirmed = true
-                if studio.storeVersion(updated, owner: ownerID) { anchorID = nil; message = "已保存人工同步点。" }
+                perform {
+                    try await studio.storeVersion(id: item.id, owner: ownerID) { version, _ in
+                        guard let i = version.passages.firstIndex(where: { $0.id == passage.id }),
+                              !version.passages[i].stale else { throw StudioError.message("对应区间已变化，请重新核对。") }
+                        version.passages[i].anchors = manual
+                        version.passages[i].confirmed = true
+                    }
+                    anchorID = nil
+                    message = "已保存人工同步点。"
+                }
             }
             Button("取消") { anchorID = nil }
         }.font(.caption).controlSize(.small)
@@ -241,40 +268,51 @@ struct VersionComparisonSheet: View {
     private func chooseFile(replacing existing: VersionComparison? = nil) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Studio.audioContentTypes
-        if panel.runModal() == .OK, let file = panel.url { load(file, replacing: existing) }
+        if panel.runModal() == .OK, let file = panel.url {
+            perform { try await load(file, replacing: existing) }
+        }
     }
 
-    private func load(_ url: URL, replacing missing: VersionComparison? = nil) {
+    private func load(_ url: URL, replacing missing: VersionComparison? = nil) async throws {
         guard let owner else { return }
-        do {
-            let file = url.standardizedFileURL.resolvingSymlinksInPath()
-            let duration = try AVAudioPlayer(contentsOf: file).duration
-            guard duration > 0 else { throw StudioError.message("录音没有可试听的时长。") }
-            let imported = SongRecord(url: file, duration: duration)
-            let known = owner.versionComparisons?.first { $0.id == imported.trackID }
-            if let missing, let known, missing.id != known.id { throw StudioError.message("这份录音已有单独保存的对应，请从已保存的版本打开。") }
-            let existing = missing ?? known
-            let savedB = Studio.savedRecord(in: studio.root, trackID: imported.trackID)
-            var item = existing ?? VersionComparison(trackID: imported.trackID, path: file.path, duration: duration,
-                revisionA: owner.revision, revisionB: savedB?.revision, fileA: AudioFileStamp(owner.path), fileB: AudioFileStamp(file.path))
-            item.duration = duration
-            item.trackID = imported.trackID
-            item.path = file.path
-            if let missing, !studio.storeVersion(item, owner: ownerID, replacing: missing.id) { return }
-            selectVersion(item)
-        } catch { message = error.localizedDescription }
+        let file = url.standardizedFileURL.resolvingSymlinksInPath()
+        let duration = try AVAudioPlayer(contentsOf: file).duration
+        guard duration > 0 else { throw StudioError.message("录音没有可试听的时长。") }
+        let imported = SongRecord(url: file, duration: duration)
+        let existing = missing ?? owner.versionComparisons?.first { $0.id == imported.trackID }
+        var item = existing ?? VersionComparison(trackID: imported.trackID, path: file.path, duration: duration,
+                                                revisionA: owner.revision)
+        item.duration = duration
+        item.trackID = imported.trackID
+        item.path = file.path
+        try await selectVersion(item, replacing: missing?.id)
     }
 
-    private func selectVersion(_ value: VersionComparison) {
+    @concurrent nonisolated private static func savedVersion(in root: URL, trackID: String) async -> SongRecord? {
+        Studio.savedRecord(in: root, trackID: trackID)
+    }
+
+    private func selectVersion(_ value: VersionComparison, replacing previousID: String? = nil) async throws {
         guard let owner else { return }
         stopPreview(); cancelSearch()
         var item = value
         item.refreshFiles(owner: owner.path)
-        let changed = owner.versionComparisons?.first { $0.id == item.id } != item
-        if changed && !studio.storeVersion(item, owner: ownerID) { return }
+        let savedB = item.id == ownerID ? owner : await Self.savedVersion(in: studio.root, trackID: item.id)
+        let existing = owner.versionComparisons?.first { $0.id == item.id }
+        if existing == nil { item.revisionB = savedB?.revision }
+        if previousID != nil || existing != item {
+            try await studio.storeVersion(id: previousID ?? item.id, owner: ownerID, creating: item) { version, _ in
+                // Refresh path metadata only. The writer rechecks both file stamps
+                // and invalidates old passages while saving the current record.
+                version.trackID = item.id
+                version.path = item.path
+                version.duration = item.duration
+                version.revisionB = item.revisionB
+            }
+        }
         selectedID = item.id
         editingID = nil; anchorID = nil
-        bSections = owner.trackID == item.trackID ? owner.sections : Studio.savedRecord(in: studio.root, trackID: item.id)?.sections ?? []
+        bSections = savedB?.sections ?? []
         bStart = 0; bEnd = min(item.duration,max(1,aEnd-aStart))
         if sameSong {
             // Use an existing repeat first. It gives the user a meaningful pair on opening the sheet.
@@ -292,23 +330,31 @@ struct VersionComparisonSheet: View {
         message = item.passages.isEmpty ? "指定两个范围后可交替试听、保存对应或查找候选。" : nil
     }
 
-    private func addPassage() {
-        guard var item = comparison, let owner else { return }
+    private func addPassage() async throws {
+        guard let item = comparison else { return }
         let a = kind == "b" ? nil : AnalysisRange(start: aStart,end: aEnd)
         let b = kind == "a" ? nil : AnalysisRange(start: bStart,end: bEnd)
         if sameSong, let a, let b, a.interval.overlaps(b.interval) { message = "请选择同曲中两个不重叠的乐段。"; return }
-        if item.passages.contains(where: { $0.id != editingID && $0.confirmed && !$0.stale && $0.a == a && $0.b == b }) { message = "这组对应已经保存。"; return }
-        let sectionA = owner.sections.first { $0.start == a?.start && $0.end == a?.end }?.id
-        let sectionB = bSections.first { $0.start == b?.start && $0.end == b?.end }?.id
-        if let editingID {
-            guard let index = item.passages.firstIndex(where: { $0.id == editingID }) else { return }
-            item.passages[index].confirm(a: a, b: b, sectionA: sectionA, sectionB: sectionB)
-        } else {
-            item.passages.append(VersionPassage(a: a, b: b, confirmed: true, sectionA: sectionA, sectionB: sectionB))
+        let revisionB = item.id == ownerID ? nil : await Self.savedVersion(in: studio.root, trackID: item.id)?.revision
+        try await studio.storeVersion(id: item.id, owner: ownerID) { version, owner in
+            if version.passages.contains(where: { $0.id != editingID && $0.confirmed && !$0.stale && $0.a == a && $0.b == b }) {
+                throw StudioError.message("这组对应已经保存。")
+            }
+            let sectionA = owner.sections.first { $0.start == a?.start && $0.end == a?.end }?.id
+            let sectionB = bSections.first { $0.start == b?.start && $0.end == b?.end }?.id
+            if let editingID {
+                guard let index = version.passages.firstIndex(where: { $0.id == editingID }) else {
+                    throw StudioError.message("对应区间已变化，请重新核对。")
+                }
+                version.passages[index].confirm(a: a, b: b, sectionA: sectionA, sectionB: sectionB)
+            } else {
+                version.passages.append(VersionPassage(a: a, b: b, confirmed: true, sectionA: sectionA, sectionB: sectionB))
+            }
+            version.revisionA = owner.revision
+            version.revisionB = item.id == ownerID ? owner.revision : revisionB
         }
-        item.revisionA = owner.revision
-        item.revisionB = Studio.savedRecord(in: studio.root, trackID: item.trackID)?.revision
-        if studio.storeVersion(item, owner: ownerID) { editingID = nil; message = "已保存对应区间。" }
+        editingID = nil
+        message = "已保存对应区间。"
     }
 
     private func play(_ sideB: Bool, range: AnalysisRange, passage: VersionPassage? = nil) {
@@ -354,21 +400,24 @@ struct VersionComparisonSheet: View {
                     defer { try? FileManager.default.removeItem(at: out) }
                     guard process === completed else { return }
                     process = nil
-                    guard var current = comparison, current.id == item.id, stampA == AudioFileStamp(owner.path),
-                          stampB == AudioFileStamp(current.path) else { message = "录音已变化，请重新查找。"; return }
                     do {
                         guard completed.terminationStatus == 0 else { throw StudioError.message("对齐失败，请检查两份录音及基础分析环境。") }
                         let matches = try JSONDecoder().decode([Match].self, from: Data(contentsOf: out))
-                        current.passages.removeAll { !$0.confirmed && $0.a == a }
-                        for match in matches where match.b.start >= 0 && match.b.start < match.b.end && match.b.end <= current.duration {
-                            if sameSong && match.b.start < a.end && a.start < match.b.end { continue }
-                            // Manual pairs and manual omissions own both of their intervals.
-                            if current.passages.contains(where: { $0.confirmed && !$0.stale &&
-                                ($0.a?.interval.overlaps(a.interval) == true || $0.b?.interval.overlaps(match.b.interval) == true) }) { continue }
-                            current.passages.append(VersionPassage(a:a,b:match.b,confirmed:false,anchors:match.anchors,similarity:match.similarity,shift:match.shift,
-                                sectionA: owner.sections.first { $0.start == a.start && $0.end == a.end }?.id))
+                        try await studio.storeVersion(id: item.id, owner: ownerID) { current, record in
+                            guard selectedID == item.id, stampA == AudioFileStamp(record.path),
+                                  stampB == AudioFileStamp(current.path) else { throw StudioError.message("录音已变化，请重新查找。") }
+                            current.passages.removeAll { !$0.confirmed && $0.a == a }
+                            let section = record.sections.first { $0.start == a.start && $0.end == a.end }?.id
+                            for match in matches where match.b.start >= 0 && match.b.start < match.b.end && match.b.end <= current.duration {
+                                if sameSong && match.b.start < a.end && a.start < match.b.end { continue }
+                                // Manual pairs and manual omissions own both of their intervals.
+                                if current.passages.contains(where: { $0.confirmed && !$0.stale &&
+                                    ($0.a?.interval.overlaps(a.interval) == true || $0.b?.interval.overlaps(match.b.interval) == true) }) { continue }
+                                current.passages.append(VersionPassage(a:a,b:match.b,confirmed:false,anchors:match.anchors,
+                                    similarity:match.similarity,shift:match.shift,sectionA:section))
+                            }
                         }
-                        if studio.storeVersion(current, owner: ownerID) {
+                        if let current = comparison, current.id == item.id {
                             message = current.passages.contains { !$0.confirmed && $0.a == a } ? "已找到候选，请交替试听核对。" : "此范围没有可靠的新对应。"
                         }
                     } catch { message = error.localizedDescription }

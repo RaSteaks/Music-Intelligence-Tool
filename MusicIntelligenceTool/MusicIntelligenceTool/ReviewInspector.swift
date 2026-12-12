@@ -3,8 +3,9 @@ import SwiftUI
 struct ReviewInspector: View {
     let studio: Studio
     let song: SongRecord
+    let catalog: CatalogIndex
     let row: Mark
-    let items: [Mark]
+    let tab: String
     let filter: CatalogFilter
     @Binding var autoAudition: Bool
     let onSelect: (Mark) -> Void
@@ -13,7 +14,10 @@ struct ReviewInspector: View {
     @State private var timeDraft = false
 
     var body: some View {
-        let index = items.firstIndex { $0.id == row.id } ?? items.endIndex
+        // Rows selected directly on a track (for example a word) can have no catalog category.
+        let position = catalog.position(row.id, in: tab)
+        let items = position == nil ? song.marks.filter { $0.kind == row.kind }.sorted { $0.start < $1.start } : catalog.items(tab)
+        let index = position ?? items.firstIndex { $0.id == row.id } ?? items.endIndex
         let before = items.prefix(index)
         let after = items.dropFirst(min(index + 1, items.count))
         let previous = before.last(where: filter.includes)
@@ -24,7 +28,7 @@ struct ReviewInspector: View {
             controls(previous: previous, next: next, pending: pending)
             Divider()
             ScrollView {
-                ReviewCard(studio: studio, song: song, row: row, editor: $editor, timeDraft: $timeDraft,
+                ReviewCard(studio: studio, song: song, catalog: catalog, row: row, editor: $editor, timeDraft: $timeDraft,
                            onAdvance: next.map { item in { onSelect(item) } }, onSelect: onSelect)
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -72,17 +76,18 @@ struct ReviewInspector: View {
 
 struct SegmentOverview: View {
     let song: SongRecord
+    let catalog: CatalogIndex
     let section: Mark
     let onSelect: (Mark) -> Void
 
     var body: some View {
         let groups = ["lyric", "emotion", "event", "note"].map { kind in
-            (kind: kind, items: CatalogCategory.items(kind, in: song).filter { $0.overlaps(section.start..<section.end) })
+            (kind: kind, items: catalog.items(kind).filter { $0.overlaps(section.start..<section.end) })
         }.filter { !$0.items.isEmpty }
         let analysis = song.sectionAnalyses?[section.id]
         let summary = analysis?.summary ?? song.summary(for: section)
         let insightIDs = Set(analysis?.insightIDs ?? [])
-        let interpretations = CatalogCategory.items("insight", in: song).filter { insightIDs.contains($0.id) }
+        let interpretations = catalog.items("insight").filter { insightIDs.contains($0.id) }
         VStack(alignment: .leading, spacing: 8) {
             Text("片段概览").font(.headline).accessibilityAddTraits(.isHeader)
             if !summary.isEmpty { Text(summary).font(.callout).textSelection(.enabled) }

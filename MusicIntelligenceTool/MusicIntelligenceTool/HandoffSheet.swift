@@ -4,19 +4,15 @@ import SwiftUI
 struct HandoffSheet: View {
     let studio: Studio
     let song: SongRecord
+    let catalog: CatalogIndex
     let onCopy: () -> Bool
     let onExported: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var category = "section"
 
     var body: some View {
-        let groups = CatalogCategory.all.map { (category: $0, items: CatalogCategory.items($0.id, in: song)) }
+        let groups = CatalogCategory.all.map { (category: $0, items: catalog.items($0.id)) }
             .filter { !$0.items.isEmpty }
-        // Insights may also appear in Events and Model Comparisons. Count each saved record once.
-        let records = Dictionary(groups.flatMap(\.items).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }).values
-        let confirmed = records.filter { $0.reviewStatus == .confirmed }.count
-        let pending = records.filter { $0.reviewStatus.needsReview }.count
-        let rejected = records.count - confirmed - pending
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 RecordPortrait(record: song, size: 48)
@@ -29,7 +25,7 @@ struct HandoffSheet: View {
                 Text("第 \(song.revision) 版 · \(durationText(song.duration))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Text("目录条目 · 已确认 \(confirmed) · 待核对 \(pending) · 已拒绝 \(rejected)")
+            Text("目录条目 · 已确认 \(catalog.confirmed) · 待核对 \(catalog.pending) · 已拒绝 \(catalog.rejected)")
                 .font(.callout.monospacedDigit()).accessibilityIdentifier("deliveryReviewCounts")
             HStack {
                 Picker("预览内容", selection: $category) {
@@ -85,7 +81,7 @@ struct HandoffSheet: View {
             Text("\(timeRangeText(row.timeRange)) · \(row.reviewStatus.title)")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             Text(row.displayName).font(.callout.weight(.medium)).textSelection(.enabled)
-            let detail = row.kind == "section" ? song.summary(for: row) : row.fields["content"]?.value ?? ""
+            let detail = row.kind == "section" ? song.sectionAnalyses?[row.id]?.summary ?? song.summary(for: row) : row.fields["content"]?.value ?? ""
             if !detail.isEmpty && detail != row.displayName {
                 Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }

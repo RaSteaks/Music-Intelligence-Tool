@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import Foundation
@@ -72,8 +73,13 @@ final class Studio {
     let modelEnvironment: ModelEnvironment
     let externalModels: ExternalModels
     let root: URL
-    var song: SongRecord?
-    var selected: String?
+    var song: SongRecord? {
+        didSet { refreshSelection() }
+    }
+    var selected: String? {
+        didSet { refreshSelection() }
+    }
+    private(set) var row: Mark?
     private(set) var inPoint: Double?
     private(set) var outPoint: Double?
     var selection: ClosedRange<Double>? {
@@ -119,11 +125,9 @@ final class Studio {
     var activeJob: AnalysisJob?
     private(set) var activeAnalysisRange: ClosedRange<Double>?
     private(set) var lastAnalysisResult: LocalAnalysisResult?
-    var cueJobs: [AnalysisJob] = []
-    private var skipCompletedJobs = false
-    private var startedJobs: [AnalysisJob] = []
-    private var analysisStates: [AnalysisJob: String] = [:]
-    private var requestedAnalysisRange: ClosedRange<Double>?
+    private var analysisTask: Task<Void, Never>?
+    private(set) var isSaving = false
+    @ObservationIgnored private var writeWaiters: [CheckedContinuation<Void, Never>] = []
     private var player: AVAudioPlayer?
     private var worker: Process?
     private var service: Process?
@@ -146,7 +150,10 @@ final class Studio {
         recents = (try? JSONDecoder().decode([RecentTrack].self, from: Data(contentsOf: recentsFile))) ?? []
     }
 
-    var row: Mark? { song?.marks.first { $0.id == selected } }
+    // Loop playback reads this every display tick. Look up the ID only when its inputs change.
+    private func refreshSelection() {
+        row = selected.flatMap { id in song?.marks.first { $0.id == id } }
+    }
     var canUndo: Bool { !history.isEmpty }
     var position: Double { playing ? player?.currentTime ?? cursor : cursor }
 
@@ -154,7 +161,10 @@ final class Studio {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.audioContentTypes
         if panel.runModal() == .OK, let url = panel.url {
-            do { try open(url) } catch { notice = error.localizedDescription }
+            Task {
+                await waitForPendingWrites()
+                do { try open(url) } catch { notice = error.localizedDescription }
+            }
         }
     }
 
@@ -168,6 +178,14 @@ final class Studio {
               Self.audioContentTypes.contains(where: { type.conforms(to: $0) }) else {
             notice = "请拖入本地音频文件，支持 WAV、MP3、FLAC 或 M4A。"
             return false
+        }
+        if isSaving, activeJob == nil, !cloudRunning {
+            // Accept the drop without blocking the event loop while an edit finishes.
+            Task {
+                await waitForPendingWrites()
+                do { try open(url) } catch { notice = error.localizedDescription }
+            }
+            return true
         }
         do {
             // Use the same import path so drops preserve saved edits and respect active analysis jobs.
@@ -183,6 +201,7 @@ final class Studio {
         let path = url.standardizedFileURL.resolvingSymlinksInPath()
         if song?.path == path.path { return }
         guard activeJob == nil, !cloudRunning else { throw StudioError.message("请等待当前分析或取消后切换歌曲。") }
+        guard !isSaving else { throw StudioError.message("正在保存当前歌曲，请稍后再切换。") }
         let audio = try AVAudioPlayer(contentsOf: path)
         guard audio.duration > 0 else { throw StudioError.message("文件没有可播放的音频。") }
         var record = SongRecord(url: path, duration: audio.duration)
@@ -245,11 +264,11 @@ final class Studio {
         history = []
         peaks = []
         peakTask?.cancel()
-        peakTask = Task {
+        peakTask = Task { [weak self] in
             do {
-                let bins = try await Task.detached(priority: .userInitiated) { try Self.waveform(path) }.value
-                if !Task.isCancelled { peaks = bins }
-            } catch { if !Task.isCancelled { notice = error.localizedDescription } }
+                let bins = try await Self.waveform(path)
+                if !Task.isCancelled { self?.peaks = bins }
+            } catch { if !Task.isCancelled { self?.notice = error.localizedDescription } }
         }
     }
 
@@ -282,7 +301,7 @@ final class Studio {
         do { try open(url); return true } catch { notice = error.localizedDescription; return false }
     }
 
-    nonisolated static func waveform(_ url: URL) throws -> [Float] {
+    @concurrent nonisolated static func waveform(_ url: URL) async throws -> [Float] {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         let count = max(1, min(24000, Int(file.length)))
         var bins = [Float](repeating: 0, count: count)
@@ -290,13 +309,27 @@ final class Studio {
         guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: size) else { return bins }
         var index: Int64 = 0
         while index < file.length {
+            try Task.checkCancellation()
             try file.read(into: buffer, frameCount: size)
             guard let channels = buffer.floatChannelData, buffer.frameLength > 0 else { break }
-            for i in 0..<Int(buffer.frameLength) {
-                let bin = min(count-1, Int((index+Int64(i))*Int64(count)/file.length))
-                for ch in 0..<Int(buffer.format.channelCount) { bins[bin] = max(bins[bin], abs(channels[ch][i])) }
+            // A decoder can refine its length while reading compressed audio.
+            let frames = file.length
+            let channelCount = Int(buffer.format.channelCount)
+            let start = index, stop = index + Int64(buffer.frameLength)
+            // Samples assigned to bin k by floor(frame * count / frames) end
+            // just before ceil((k + 1) * frames / count). A bin may span reads.
+            while index < stop {
+                let bin = min(count - 1, Int(index * Int64(count) / frames))
+                let boundary = (Int64(bin + 1) * frames + Int64(count - 1)) / Int64(count)
+                let next = bin == count - 1 ? stop : min(stop, boundary)
+                let offset = Int(index - start)
+                for ch in 0..<channelCount {
+                    var peak: Float = 0
+                    vDSP_maxmgv(channels[ch] + offset, 1, &peak, vDSP_Length(next - index))
+                    bins[bin] = max(bins[bin], peak)
+                }
+                index = next
             }
-            index += Int64(buffer.frameLength)
         }
         return bins
     }
@@ -379,16 +412,60 @@ final class Studio {
         } catch { notice = error.localizedDescription }
     }
 
+    // Reserve the writer BEFORE taking a snapshot. Main-actor isolation alone allows
+    // another edit to read an old revision while the first one is being encoded.
+    private func beginWrite() async {
+        if isSaving {
+            await withCheckedContinuation { writeWaiters.append($0) }
+        } else {
+            isSaving = true
+        }
+    }
+
+    private func endWrite() {
+        if writeWaiters.isEmpty { isSaving = false }
+        else { writeWaiters.removeFirst().resume() }
+    }
+
+    // Publication follows the atomic write, including when a job is cancelled mid-save.
+    @discardableResult private func persist(_ record: SongRecord) async throws -> SongRecord {
+        let saved = try await record.saved(in: root, previous: song)
+        song = saved
+        return saved
+    }
+
+    @discardableResult func updateRecord(_ update: @MainActor (inout SongRecord) async throws -> Void) async throws -> SongRecord {
+        await beginWrite()
+        defer { endWrite() }
+        guard var current = song else { throw StudioError.message("歌曲已关闭。") }
+        try await update(&current)
+        return try await persist(current)
+    }
+
     /// A no-op is safe to continue from, but a failed save must leave any draft open.
-    @discardableResult func edit(_ change: (inout SongRecord) -> Void) -> Bool {
+    @discardableResult func edit(_ change: (inout SongRecord) throws -> Void) async -> Bool {
+        await beginWrite()
+        defer { endWrite() }
         guard var current = song else { return false }
         let old = current.marks
-        change(&current)
+        do { try change(&current) }
+        catch { notice = error.localizedDescription; return false }
         guard old != current.marks else { return true }
-        let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.id, $0) })
-        let updated = Dictionary(uniqueKeysWithValues: current.marks.map { ($0.id, $0) })
-        let changed = Set(previous.keys).union(updated.keys).filter { previous[$0] != updated[$0] }
-        if changed.contains(where: { previous[$0]?.kind == "event" || updated[$0]?.kind == "event" }), let song {
+        // Most edits only change fields in place. Avoid building two full mark
+        // dictionaries for these edits, while keeping undo independent of ordering.
+        var changed = Set<String>()
+        if old.count == current.marks.count && zip(old, current.marks).allSatisfy({ $0.id == $1.id }) {
+            for (before, after) in zip(old, current.marks) where before != after { changed.insert(before.id) }
+        } else {
+            var previous = Dictionary(uniqueKeysWithValues: old.lazy.map { ($0.id, $0) })
+            for mark in current.marks {
+                if previous.removeValue(forKey: mark.id) != mark { changed.insert(mark.id) }
+            }
+            changed.formUnion(previous.keys)
+        }
+        let prior = old.filter { changed.contains($0.id) }
+        if let song, prior.contains(where: { $0.kind == "event" }) ||
+            current.marks.contains(where: { $0.kind == "event" && changed.contains($0.id) }) {
             current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
         }
         if old.filter({ $0.kind == "section" }).map(\.end) != current.sections.map(\.end) {
@@ -397,14 +474,15 @@ final class Studio {
             current.invalidateAnalysis(.harmony, kinds: ["key_region", "modulation"])
         }
         do {
-            try current.save(in: root)
-            history.append((old.filter { changed.contains($0.id) }, Set(changed)))
-            song = current
+            try await persist(current)
+            history.append((prior, changed))
             return true
         } catch { notice = error.localizedDescription; return false }
     }
     /// Returns whether an edit was actually undone, so the caller can confirm it.
-    @discardableResult func undo() -> Bool {
+    @discardableResult func undo() async -> Bool {
+        await beginWrite()
+        defer { endWrite() }
         guard let entry = history.last, var current = song else { return false }
         current.marks.removeAll { entry.affected.contains($0.id) }
         current.marks += entry.prior
@@ -413,9 +491,8 @@ final class Studio {
             current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
         }
         do {
-            try current.save(in: root)
+            try await persist(current)
             history.removeLast()
-            song = current
             if row == nil { selected = current.sections.first?.id }
             return true
         } catch { notice = error.localizedDescription; return false }
@@ -431,43 +508,47 @@ final class Studio {
         selected = nil
     }
 
-    func deleteSection(_ id: String) {
+    func deleteSection(_ id: String) async {
         var neighbour: String?
-        edit { neighbour = $0.deleteSection(id) }
+        await edit { neighbour = $0.deleteSection(id) }
         if selected == id, row == nil { clearAudition(pause: true); selected = neighbour }
     }
 
-    func deleteMark(_ id: String) {
+    func deleteMark(_ id: String) async {
         guard let mark = song?.marks.first(where: { $0.id == id }) else { return }
         if mark.kind == "section" {
-            deleteSection(id)
+            await deleteSection(id)
             return
         }
-        edit { doc in
-            doc.marks.removeAll { $0.id == id }
-            if mark.kind == "lyric" {
+        await edit { doc in
+            guard let index = doc.marks.firstIndex(where: { $0.id == id }) else { return }
+            let removed = doc.marks.remove(at: index)
+            if removed.kind == "lyric" {
                 // Word alignment belongs to the removed text and must share its undo entry.
-                doc.invalidateWords(from: mark.start, to: mark.end)
+                doc.invalidateWords(from: removed.start, to: removed.end)
             }
         }
         if selected == id, row == nil { deselect() }
     }
 
-    @discardableResult func add(_ kind: String, in range: ClosedRange<Double>? = nil, label: String = "") -> Bool {
+    @discardableResult func add(_ kind: String, in range: ClosedRange<Double>? = nil, label: String = "") async -> Bool {
+        let previousSelection = selected
         let a = range?.lowerBound ?? inPoint ?? outPoint ?? position
         let b = range?.upperBound ?? outPoint ?? a
         if kind == "section" {
-            guard edit({ doc in
+            guard await edit({ doc in
                 for t in [a, b] {
                     if let part = doc.sections.first(where: { $0.start < t && t < $0.end }) { doc.split(part.id, at: t) }
                 }
             }) else { return false }
-            selected = song?.sections.first(where: { $0.start == a })?.id
+            if selected == previousSelection { selected = song?.sections.first(where: { $0.start == a })?.id }
         } else {
             let row = Mark.manual(kind, from: a, to: b, label: label)
-            guard edit({ $0.marks.append(row) }) else { return false }
-            clearAudition(pause: true)
-            selected = row.id
+            guard await edit({ $0.marks.append(row) }) else { return false }
+            if selected == previousSelection {
+                clearAudition(pause: true)
+                selected = row.id
+            }
             visibleKinds.insert(kind)
         }
         return true
@@ -492,7 +573,8 @@ final class Studio {
             var request = URLRequest(url: endpoint, timeoutInterval: 3)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONEncoder().encode(song)
+            request.httpBody = try await Task.detached(priority: .userInitiated) { try JSONEncoder().encode(song) }.value
+            guard agentSendID == sendID else { return }
             let (data, response) = try await URLSession.shared.data(for: request)
             guard agentSendID == sendID else { return }
             guard (response as? HTTPURLResponse)?.statusCode == 202 else {
@@ -542,38 +624,57 @@ final class Studio {
 
     func run(_ jobs: [AnalysisJob], range: ClosedRange<Double>? = nil, skipCompleted: Bool = false, melodySource: String = "follow") {
         guard !jobs.isEmpty, activeJob == nil, !modelEnvironment.isModifyingFiles, let song else { return }
-        let requested = range ?? 0...song.duration
-        if jobs.contains(.melody), melodySource != "follow" {
-            guard edit({ $0.setMelodySource(melodySource, in: requested) }) else { return }
-        }
-        skipCompletedJobs = skipCompleted
+        let whole = 0...song.duration
+        let requested = range ?? whole
+        // MCP needs an immediate running/ready answer. Later jobs are rechecked
+        // at the front of the queue because an upstream result can invalidate them.
+        guard let first = jobs.firstIndex(where: { !skipCompleted || !song.hasCompleted($0, in: $0.requiresWholeTrack ? whole : requested) }) else { return }
         lastAnalysisResult = nil
-        startedJobs = []
-        analysisStates = [:]
-        cueJobs = jobs
-        let interval = range ?? 0...song.duration
-        requestedAnalysisRange = interval
-        launchNext(interval)
+        activeJob = jobs[first]
+        analysisTask = Task {
+            defer { analysisTask = nil; activeJob = nil; activeAnalysisRange = nil }
+            if jobs.contains(.melody), melodySource != "follow" {
+                guard await edit({ $0.setMelodySource(melodySource, in: requested) }) else { return }
+            }
+            var started: [AnalysisJob] = []
+            var states: [AnalysisJob: String] = [:]
+            for job in jobs[first...] {
+                if Task.isCancelled { break }
+                let bounds = job.requiresWholeTrack ? whole : requested
+                if skipCompleted, self.song?.hasCompleted(job, in: bounds) == true { continue }
+                started.append(job)
+                activeJob = job
+                activeAnalysisRange = bounds
+                do {
+                    guard bounds.upperBound > bounds.lowerBound else { throw StudioError.message("请选择有时长的区间。") }
+                    let source = try await updateRecord { $0.status[job.rawValue] = "分析中" }
+                    try Task.checkCancellation()
+                    let result = try await analyze(job, in: bounds, source: source)
+                    let saved = try await updateRecord { current in
+                        try Task.checkCancellation()
+                        Self.merge(result, job: job, bounds: bounds, source: source, into: &current)
+                    }
+                    states[job] = saved.status[job.rawValue]
+                } catch {
+                    let status = Task.isCancelled ? "已取消" : "失败 · " + error.localizedDescription
+                    do {
+                        try await updateRecord { $0.status[job.rawValue] = status }
+                        states[job] = status
+                    } catch {
+                        states[job] = "未保存结果"
+                        notice = error.localizedDescription
+                    }
+                }
+            }
+            let actual = started.allSatisfy(\.requiresWholeTrack) ? whole : requested
+            lastAnalysisResult = LocalAnalysisResult(jobs: started, states: states, range: actual, cancelled: Task.isCancelled)
+        }
     }
 
-    private func launchNext(_ interval: ClosedRange<Double>) {
-        guard !cueJobs.isEmpty, var doc = song else { finishAnalysis(); return }
-        let job = cueJobs.removeFirst()
-        let bounds = job.requiresWholeTrack ? 0...doc.duration : interval
-        // MCP checks completion when a job reaches the front: a successful
-        // upstream job may invalidate it, while a failed upstream job should
-        // not force unrelated completed analyses to run again.
-        if skipCompletedJobs && doc.hasCompleted(job, in: bounds) {
-            launchNext(interval); return
-        }
-        activeJob = job
-        activeAnalysisRange = bounds
-        startedJobs.append(job)
-        let dir = root.appendingPathComponent(doc.trackID)
-        let runID = UUID().uuidString
-        let out = dir.appendingPathComponent(runID+".json")
-        let log = dir.appendingPathComponent(job.rawValue+".log")
-        let sourceSections = doc.sections.map { [$0.start, $0.end] }
+    // Compare the exact input revision with the latest saved edits, after acquiring
+    // the writer. Edits made while Python was running must survive the merge.
+    private static func merge(_ result: JobResult, job: AnalysisJob, bounds: ClosedRange<Double>,
+                              source doc: SongRecord, into current: inout SongRecord) {
         func inputMarks(_ record: SongRecord) -> [Mark] {
             let scope = bounds.lowerBound..<bounds.upperBound
             switch job {
@@ -592,79 +693,59 @@ final class Studio {
             }
         }
         let previousActivity = sourceActivity(doc)
-        do {
-            guard bounds.upperBound > bounds.lowerBound else { throw StudioError.message("请选择有时长的区间。") }
-            let python: String
-            switch job {
-            case .emotion: python = ".venv-emotion/bin/python"
-            case .alignment: python = ".venv-align/bin/python"
-            case .melody: python = ".venv-music/bin/python"
-            default: python = ".venv/bin/python"
-            }
-            let p = try Runtime.process("analysis_worker", args: [job.rawValue, dir.appendingPathComponent("analysis.json").path,
-                out.path, Runtime.root.path, String(bounds.lowerBound), String(bounds.upperBound)], python: python)
-            try Data().write(to: log)
-            let output = try FileHandle(forWritingTo: log)
-            p.standardOutput = output
-            p.standardError = output
-            p.currentDirectoryURL = dir
-            p.terminationHandler = { [weak self] proc in
-                try? output.close()
-                Task { @MainActor [weak self] in
-                    guard let self, self.worker === proc, var current = self.song else { return }
-                    self.worker = nil
-                    defer { try? FileManager.default.removeItem(at: out); self.launchNext(interval) }
-                    do {
-                        if proc.terminationStatus != 0 {
-                            let lines = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n")
-                            throw StudioError.message(String(lines?.last?.suffix(240) ?? "进程退出"))
-                        }
-                        let result = try JSONDecoder().decode(JobResult.self, from: Data(contentsOf: out))
-                        if sourceMarks != inputMarks(current) || previousActivity != sourceActivity(current) {
-                            current.invalidateAnalysis(job, in: bounds.lowerBound..<bounds.upperBound)
-                        } else {
-                            current.apply(result, job: job, range: bounds.lowerBound..<bounds.upperBound)
-                            if [.emotion, .repetition, .harmony].contains(job) && sourceSections != current.sections.map({ [$0.start, $0.end] }) {
-                                current.invalidateAnalysis(job)
-                            }
-                        }
-                    } catch { current.status[job.rawValue] = "失败 · " + error.localizedDescription }
-                    self.persistAnalysis(current, job: job)
-                }
-            }
-            doc.status[job.rawValue] = "分析中"
-            try doc.save(in: root)
-            song = doc
-            worker = p
-            try p.run()
-        } catch {
-            worker = nil
-            doc.status[job.rawValue] = "失败 · " + error.localizedDescription
-            persistAnalysis(doc, job: job)
-            launchNext(interval)
+        let scope = bounds.lowerBound..<bounds.upperBound
+        guard sourceMarks == inputMarks(current), previousActivity == sourceActivity(current) else {
+            current.invalidateAnalysis(job, in: scope)
+            return
+        }
+        current.apply(result, job: job, range: scope)
+        if [.emotion, .repetition, .harmony].contains(job),
+           doc.sections.map({ [$0.start, $0.end] }) != current.sections.map({ [$0.start, $0.end] }) {
+            current.invalidateAnalysis(job)
         }
     }
 
-    private func finishAnalysis(cancelled: Bool = false) {
-        if let range = requestedAnalysisRange, let song, !startedJobs.isEmpty {
-            let actualRange = startedJobs.allSatisfy(\.requiresWholeTrack) ? 0...song.duration : range
-            lastAnalysisResult = LocalAnalysisResult(jobs: startedJobs, states: analysisStates, range: actualRange, cancelled: cancelled)
+    private func analyze(_ job: AnalysisJob, in bounds: ClosedRange<Double>, source doc: SongRecord) async throws -> JobResult {
+        let dir = root.appendingPathComponent(doc.trackID)
+        let runID = UUID().uuidString
+        // Pin the committed file before yielding to another edit. Atomic replacements
+        // of analysis.json during Python startup must not change the worker's input.
+        let input = dir.appendingPathComponent(runID+"-input.json")
+        let live = dir.appendingPathComponent("analysis.json")
+        do { try FileManager.default.linkItem(at: live, to: input) }
+        catch { try FileManager.default.copyItem(at: live, to: input) }
+        defer { try? FileManager.default.removeItem(at: input) }
+        let out = dir.appendingPathComponent(runID+".json")
+        let log = dir.appendingPathComponent(job.rawValue+".log")
+        let python: String
+        switch job {
+        case .emotion: python = ".venv-emotion/bin/python"
+        case .alignment: python = ".venv-align/bin/python"
+        case .melody: python = ".venv-music/bin/python"
+        default: python = ".venv/bin/python"
         }
-        startedJobs = []
-        analysisStates = [:]
-        requestedAnalysisRange = nil
-        activeAnalysisRange = nil
-        activeJob = nil
-    }
-    private func persistAnalysis(_ doc: SongRecord, job: AnalysisJob) {
-        var updated = doc
-        do {
-            try updated.save(in: root)
-            song = updated
-            analysisStates[job] = updated.status[job.rawValue]
-        } catch {
-            analysisStates[job] = "未保存结果"
-            notice = error.localizedDescription
+        let p = try Runtime.process("analysis_worker", args: [job.rawValue, input.path,
+            out.path, Runtime.root.path, String(bounds.lowerBound), String(bounds.upperBound)], python: python)
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        p.standardOutput = output
+        p.standardError = output
+        p.currentDirectoryURL = dir
+        worker = p
+        defer { worker = nil; try? output.close(); try? FileManager.default.removeItem(at: out) }
+        return try await withCheckedThrowingContinuation { continuation in
+            p.terminationHandler = { proc in
+                // The Process callback runs off the main actor. Decode before resuming.
+                continuation.resume(with: Result {
+                    if proc.terminationStatus != 0 {
+                        let lines = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n")
+                        throw StudioError.message(String(lines?.last?.suffix(240) ?? "进程退出"))
+                    }
+                    return try JSONDecoder().decode(JobResult.self, from: Data(contentsOf: out))
+                })
+            }
+            do { try p.run() }
+            catch { continuation.resume(throwing: error) }
         }
     }
 
@@ -710,20 +791,17 @@ final class Studio {
             let key = try externalModels.key(for: connection)
             let summaryKey = try externalModels.key(for: summaryConnection)
             let batch = CloudBatch(ranges: plan.ranges, audioSources: plan.audioSources, maximumRequests: plan.maximumRequests)
-            try updateCloudRecord { record in
-                if record.cloudBatches == nil { record.cloudBatches = [] }
-                record.cloudBatches?.append(batch)
-            }
             cloudProgress = "准备整曲分析…"
             cloudTask = Task {
                 defer { cloudTask = nil; cloudProgress = nil }
                 do {
+                    try await appendBatch(batch)
                     var completedRuns: [String] = []
                     for (index, range) in plan.ranges.enumerated() {
                         try Task.checkCancellation()
                         let options = CloudTaskOptions(audioSources: plan.audioSources)
                         guard let current = song,
-                              try current.cloudInputFingerprint(in: range, options: options) == snapshot.cloudInputFingerprint(in: range, options: options) else {
+                              try await current.backgroundFingerprint(in: range, options: options) == snapshot.backgroundFingerprint(in: range, options: options) else {
                             throw CloudError.configuration("待分析片段的输入已变化，已停止批次。已完成结果保留，请重新预览后运行。")
                         }
                         let id = try await performCloud(snapshot: snapshot, connection: connection, key: key,
@@ -747,14 +825,14 @@ final class Studio {
                     let id = try await performCloud(snapshot: current, connection: summaryConnection, key: summaryKey,
                                                     task: .overview, range: range, options: options, force: force,
                                                     batchID: batch.id, progressPrefix: "整曲汇总 · ")
-                    try updateCloudRecord { record in
+                    try await updateRecord { record in
                         if let index = record.cloudBatches?.firstIndex(where: { $0.id == batch.id }) {
                             record.cloudBatches?[index].summaryRunID = id
                             record.cloudBatches?[index].status = record.cloudRuns?.first(where: { $0.id == id })?.status == "待更新" ? "待更新" : "完成"
                         }
                     }
                 } catch {
-                    do { try finishInterruptedBatch(batch.id, error: error) }
+                    do { try await finishInterruptedBatch(batch.id, error: error) }
                     catch { notice = "批次状态保存失败：" + error.localizedDescription; return }
                     if !Task.isCancelled { notice = error.localizedDescription }
                 }
@@ -794,23 +872,27 @@ final class Studio {
             var batch = CloudBatch(ranges: plan.windows.map(\.target), audioSources: [.original], maximumRequests: plan.requestCount)
             batch.mode = "wholeSong"
             batch.allowedStems = plan.allowedStems
-            try updateCloudRecord { record in
-                if record.cloudBatches == nil { record.cloudBatches = [] }
-                record.cloudBatches?.append(batch)
-            }
             cloudProgress = "准备听整首原曲…"
             cloudTask = Task {
                 defer { cloudTask = nil; cloudProgress = nil }
                 do {
+                    try await appendBatch(batch)
                     try await performWholeSong(snapshot: snapshot, connection: connection, key: key,
                                                summary: summary, plan: plan, batchID: batch.id, force: force)
                 } catch {
-                    do { try finishInterruptedBatch(batch.id, error: error) }
+                    do { try await finishInterruptedBatch(batch.id, error: error) }
                     catch { notice = "批次状态保存失败：" + error.localizedDescription; return }
                     if !Task.isCancelled { notice = error.localizedDescription }
                 }
             }
         } catch { notice = error.localizedDescription }
+    }
+
+    private func appendBatch(_ batch: CloudBatch) async throws {
+        try await updateRecord { record in
+            if record.cloudBatches == nil { record.cloudBatches = [] }
+            record.cloudBatches?.append(batch)
+        }
     }
 
     private func performWholeSong(snapshot: SongRecord, connection: ModelConnection, key: String,
@@ -863,7 +945,7 @@ final class Studio {
                                                batchID: batchID, expectedSourceStamp: plan.sourceStamp, progressPrefix: "整曲汇总 · ")
         }
         try Task.checkCancellation()
-        try updateCloudRecord { record in
+        try await updateRecord { record in
             guard let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) else { return }
             let status = record.hasCurrentCloudRuns(runs + [summaryID]) ? "完成" : "待更新"
             record.cloudBatches?[index].summaryRunID = summaryID
@@ -871,8 +953,8 @@ final class Studio {
         }
     }
 
-    private func finishInterruptedBatch(_ batchID: String, error: Error) throws {
-        try updateCloudRecord { record in
+    private func finishInterruptedBatch(_ batchID: String, error: Error) async throws {
+        try await updateRecord { record in
             guard let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) else { return }
             let ids = Set(record.cloudBatches?[index].runIDs ?? [])
             let hasResults = record.cloudRuns?.contains { ids.contains($0.id) && $0.hasCurrentResult } == true
@@ -896,22 +978,22 @@ final class Studio {
                 if range.duration * Double(options.audioSources.count) > connection.maxAudioSeconds { throw CloudError.configuration("音频合计时长超过其中一个连接的限制。") }
             }
             let keys = try connections.map { try externalModels.key(for: $0) }
-            let fingerprint = try snapshot.cloudInputFingerprint(in: range, options: options)
             var batch = CloudBatch(ranges: [range, range], audioSources: options.audioSources, maximumRequests: 2)
             batch.mode = "models"
-            try updateCloudRecord { record in
-                if record.cloudBatches == nil { record.cloudBatches = [] }
-                record.cloudBatches?.append(batch)
-            }
             cloudProgress = "准备同一输入的双模型对照…"
             cloudTask = Task {
                 defer { cloudTask = nil; cloudProgress = nil }
+                let fingerprint: String
+                do {
+                    fingerprint = try await snapshot.backgroundFingerprint(in: range, options: options)
+                    try await appendBatch(batch)
+                } catch { notice = error.localizedDescription; return }
                 var successes = 0
                 var failures: [String] = []
                 for index in connections.indices {
                     if Task.isCancelled { break }
                     do {
-                        guard let current = song, try current.cloudInputFingerprint(in: range, options: options) == fingerprint else {
+                        guard let current = song, try await current.backgroundFingerprint(in: range, options: options) == fingerprint else {
                             throw CloudError.configuration("输入已变化，当前对照需要重新运行。")
                         }
                         _ = try await performCloud(snapshot: snapshot, connection: connections[index], key: keys[index], task: task,
@@ -921,7 +1003,7 @@ final class Studio {
                     } catch { failures.append(connections[index].name + "：" + error.localizedDescription) }
                 }
                 do {
-                    try updateCloudRecord { record in
+                    try await updateRecord { record in
                         if let index = record.cloudBatches?.firstIndex(where: { $0.id == batch.id }) {
                             let ids = Set(record.cloudBatches?[index].runIDs ?? [])
                             let stale = record.cloudRuns?.contains { ids.contains($0.id) && $0.status == "待更新" } == true
@@ -944,9 +1026,8 @@ final class Studio {
         defer { try? FileManager.default.removeItem(at: directory) }
         do {
             try Task.checkCancellation()
-            let input = try snapshot.preparedCloudInput(in: range, options: options)
-            let context = input.context
-            let fingerprint = try snapshot.cloudInputFingerprint(data: input.data, options: options)
+            let (context, fingerprint) = try await snapshot.cloudRequestInput(in: range, options: options)
+            try Task.checkCancellation()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             var run = CloudRun(task: task, provider: connection.provider.rawValue, model: connection.model,
                                range: range, inputRevision: snapshot.revision, inputFingerprint: fingerprint)
@@ -954,7 +1035,7 @@ final class Studio {
             run.promptVersion = options.listeningStage == nil ? "music-insights-v3" : "whole-song-listening-v1"
             run.endpointHost = try connection.endpoint(connection.apiStyle.path).host
             runID = run.id
-            try updateCloudRecord { record in
+            try await updateRecord { record in
                 if record.cloudRuns == nil { record.cloudRuns = [] }
                 record.cloudRuns?.append(run)
                 if let batchID, let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) {
@@ -974,20 +1055,25 @@ final class Studio {
                 let audio = try await CloudAudio.prepare(source: URL(fileURLWithPath: path), range: reference.range, directory: directory)
                 attachments.append(CloudAudioAttachment(reference: reference, data: audio))
             }
-            try Task.checkCancellation()
-            if let expectedSourceStamp, try snapshot.sourceFileStamp() != expectedSourceStamp {
-                throw CloudError.configuration("预览后的原曲文件已变化，已停止后续请求。请重新核对音源。")
-            }
-            if let batchID, let current = song, let batch = current.cloudBatches?.first(where: { $0.id == batchID }), batch.mode != "models" {
-                // Cutting audio can suspend the task while the user edits a
-                // previously completed segment. Check again before sending.
-                guard current.hasCurrentCloudRuns(batch.runIDs.filter { $0 != run.id }),
-                      try current.cloudInputFingerprint(in: range, options: options) == fingerprint else {
-                    throw CloudError.configuration("批次输入已变化，已停止后续请求。")
-                }
-            }
             if !attachments.isEmpty {
-                run.audioFingerprint = SongRecord.digest(Data(attachments.map { $0.reference.id + ":" + SongRecord.digest($0.data) }.joined(separator: "|").utf8))
+                run.audioFingerprint = await CloudClient.audioFingerprint(attachments)
+            }
+            try Task.checkCancellation()
+            // Hashing, encoding and waiting for the writer can all suspend. Check
+            // against the revision being committed, for both cache hits and new calls.
+            func validateInputs(_ record: SongRecord) async throws {
+                try Task.checkCancellation()
+                if let batchID, let batch = record.cloudBatches?.first(where: { $0.id == batchID }) {
+                    let priorRuns = batch.runIDs.filter { $0 != run.id }
+                    guard batch.mode == "models" || record.hasCurrentCloudRuns(priorRuns),
+                          try await record.backgroundFingerprint(in: range, options: options) == fingerprint else {
+                        throw CloudError.configuration("批次输入已变化，已停止后续请求。")
+                    }
+                }
+                if let expectedSourceStamp, try record.sourceFileStamp() != expectedSourceStamp {
+                    throw WholeSongPlan.sourceChanged
+                }
+                try Task.checkCancellation()
             }
             let cacheKey = [connection.validationSignature, String(connection.maxOutputTokens), task.rawValue,
                             fingerprint, run.audioFingerprint ?? "", run.promptVersion].joined(separator: "|")
@@ -995,7 +1081,11 @@ final class Studio {
             if !force, let cached = song?.cloudRuns?.last(where: {
                 $0.id != run.id && $0.requestFingerprint == run.requestFingerprint && $0.hasCurrentResult
             }) {
-                try updateCloudRecord { record in
+                try await updateRecord { record in
+                    try await validateInputs(record)
+                    guard record.hasCurrentCloudRuns([cached.id]) else {
+                        throw CloudError.configuration("缓存依据已变化，请重新预览。")
+                    }
                     record.cloudRuns?.removeAll { $0.id == run.id }
                     if let batchID, let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }) {
                         record.cloudBatches?[index].runIDs.removeAll { $0 == run.id }
@@ -1008,9 +1098,11 @@ final class Studio {
             }
             cloudProgress = progressPrefix + (attachments.isEmpty ? "正在解读分析结果…" : "正在上传并分析音频…")
             let client = CloudClient()
-            let request = try client.makeRequest(connection: connection, key: key, context: context, task: task, attachments: attachments)
+            let request = try await client.prepareRequest(connection: connection, key: key, context: context, task: task, attachments: attachments)
+            try Task.checkCancellation()
             run.status = "分析中"
-            try updateCloudRecord { record in
+            try await updateRecord { record in
+                try await validateInputs(record)
                 if let batchID, let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }), var batch = record.cloudBatches?[index] {
                     guard batch.submittedRequests < batch.maximumRequests else {
                         throw CloudError.configuration("本批次已达到请求上限。")
@@ -1020,17 +1112,22 @@ final class Studio {
                 }
                 if let index = record.cloudRuns?.firstIndex(where: { $0.id == run.id }) { record.cloudRuns?[index] = run }
             }
+            try Task.checkCancellation()
+            if let expectedSourceStamp, try snapshot.sourceFileStamp() != expectedSourceStamp {
+                throw WholeSongPlan.sourceChanged
+            }
             submitted = true
             let response = try await client.complete(request, style: connection.apiStyle, context: context, task: task)
             try Task.checkCancellation()
             cloudProgress = progressPrefix + "校验并保存建议…"
-            try updateCloudRecord { record in
+            try await updateRecord { record in
                 if let index = record.cloudRuns?.firstIndex(where: { $0.id == run.id }) {
                     record.cloudRuns?[index].actualModel = response.model
                     record.cloudRuns?[index].upstreamProvider = response.provider
                     record.cloudRuns?[index].usage = response.usage
                 }
-                try record.applyCloud(response.answer, runID: run.id)
+                try Task.checkCancellation()
+                try await record.mergeCloudAnswer(response.answer, runID: run.id)
             }
             selected = song?.marks.first { $0.fields["label"]?.origin?.runID == run.id }?.id ?? selected
             visibleKinds.insert("insight")
@@ -1039,7 +1136,12 @@ final class Studio {
             let cancelled = Task.isCancelled || error is CancellationError
             let message = cancelled ? "已取消。已经提交的远端请求可能仍产生费用。" : error.localizedDescription
             if let runID {
-                try updateCloudRecord { record in
+                try await updateRecord { record in
+                    if !submitted, let batchID, let index = record.cloudBatches?.firstIndex(where: { $0.id == batchID }),
+                       record.cloudRuns?.first(where: { $0.id == runID })?.status == "分析中" {
+                        // A cancellation or replaced source after the reservation did not use a request.
+                        record.cloudBatches?[index].submittedRequests -= 1
+                    }
                     if let index = record.cloudRuns?.firstIndex(where: { $0.id == runID }) {
                         let uncertain = submitted && (error as? CloudError)?.requestMayStillBeRunning == true
                         record.cloudRuns?[index].status = cancelled ? "已取消" : uncertain ? "结果未确认" : "失败"
@@ -1058,27 +1160,13 @@ final class Studio {
         }
     }
 
-    private func updateCloudRecord(_ update: (inout SongRecord) throws -> Void) throws {
-        guard var record = song else { throw CloudError.configuration("歌曲已关闭。") }
-        try update(&record)
-        try record.save(in: root)
-        song = record
-    }
-
     func cancelCloud() {
         cloudTask?.cancel()
         if cloudTask != nil { cloudProgress = "正在取消…" }
     }
     func cancel() {
-        cueJobs = []
-        let process = worker
-        worker = nil
-        if process?.isRunning == true { process?.terminate() }
-        if var current = song, let job = activeJob {
-            current.status[job.rawValue] = "已取消"
-            persistAnalysis(current, job: job)
-        }
-        finishAnalysis(cancelled: true)
+        analysisTask?.cancel()
+        if let worker, worker.isRunning { worker.terminate() }
     }
 
     func startMCP() {
@@ -1122,7 +1210,8 @@ final class Studio {
         } catch { serviceStatus = error.localizedDescription }
     }
 
-    private func receive(_ line: String) {
+    private func receive(_ line: String) async {
+        await waitForPendingWrites()
         let response: [String: String]
         do {
             guard !modelEnvironment.isModifyingFiles else { throw StudioError.message("模型正在下载或清理，请稍后再发起分析。") }
@@ -1187,5 +1276,11 @@ final class Studio {
         try? serviceInput?.close()
         if p?.isRunning == true { p?.terminate() }
     }
-    func stop() { cancel(); cancelCloud(); stopService(); modelEnvironment.cancel(); player?.stop() }
+    func waitForPendingWrites() async {
+        guard isSaving else { return }
+        await beginWrite()
+        endWrite()
+    }
+
+    func stop() { cancel(); cancelCloud(); peakTask?.cancel(); stopService(); modelEnvironment.cancel(); player?.stop() }
 }

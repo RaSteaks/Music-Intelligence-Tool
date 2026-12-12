@@ -50,7 +50,7 @@ struct TimelineInteractionTests {
         #expect(lyric.reviewStatus == .confirmed)
     }
 
-    @Test func cuePointsBuildSectionsAndSupportCorrections() throws {
+    @Test func cuePointsBuildSectionsAndSupportCorrections() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let studio = Studio(root: root)
@@ -59,15 +59,15 @@ struct TimelineInteractionTests {
         studio.seek(12.5)
         studio.markPoint(.exit)
         #expect(studio.selection == 0...12.5)
-        studio.add("section")
+        await studio.add("section")
         studio.seek(23.75)
         studio.markPoint(.exit)
         #expect(studio.selection == 12.5...23.75)
-        studio.add("section")
+        await studio.add("section")
         studio.seek(50)
         studio.markPoint(.exit)
         #expect(studio.selection == 23.75...50)
-        studio.add("section")
+        await studio.add("section")
         #expect(studio.song?.sections.map(\.start) == [0, 12.5, 23.75, 50])
         #expect(studio.song?.sections.map(\.end) == [12.5, 23.75, 50, 60])
         studio.selection = 0...20

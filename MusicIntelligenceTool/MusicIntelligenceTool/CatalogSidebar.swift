@@ -35,22 +35,75 @@ struct CatalogCategory: Identifiable {
 
     static func category(_ id: String) -> CatalogCategory? { all.first { $0.id == id } }
     static func title(_ id: String) -> String { category(id)?.title ?? id }
+}
 
-    static func items(_ tab: String, in song: SongRecord) -> [Mark] {
-        // Comparison findings are the same records shown in the insight list, not copies.
-        if tab == "models" {
-            let runs = Set((song.cloudBatches ?? []).filter { $0.mode == "models" }.flatMap(\.runIDs))
-            return song.marks.filter { $0.fields["label"]?.origin.map { runs.contains($0.runID) } == true }
-                .sorted { $0.start < $1.start }
+/// Only catalog rows need sorting. Dense pitch, beat and acoustic tracks stay out of this index.
+struct CatalogIndex {
+    private static let direct = Set(CatalogCategory.all.map(\.id)).subtracting(["models"])
+    let trackID: String
+    let revision: Int
+    private var groups: [String: [Mark]] = [:]
+    private var positions: [String: [String: Int]] = [:]
+    private var confirmedCounts: [String: Int] = [:]
+    private(set) var confirmed = 0
+    private(set) var pending = 0
+    private(set) var rejected = 0
+
+    init(_ song: SongRecord) {
+        trackID = song.trackID
+        revision = song.revision
+        let runs = Set((song.cloudBatches ?? []).filter { $0.mode == "models" }.flatMap(\.runIDs))
+        for row in song.marks {
+            var categories: [String]
+            switch row.kind {
+            case "emotion_turn": categories = ["emotion"]
+            case "groove_hit", "groove_summary": categories = ["groove"]
+            case "key", "key_region", "modulation", "local_degree": categories = ["chord"]
+            case "rhythm_summary", "tempo": categories = ["rhythm"]
+            case "melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source", "motif_hit":
+                categories = ["melody"]
+            case "insight" where row.fields["category"]?.value == "event": categories = ["event", "insight"]
+            default: categories = Self.direct.contains(row.kind) ? [row.kind] : []
+            }
+            if !runs.isEmpty, let origin = row.fields["label"]?.origin, runs.contains(origin.runID) {
+                categories.append("models")
+            }
+            guard !categories.isEmpty else { continue }
+            // Shared insights appear in each applicable list but count only once in the handoff.
+            let status = row.reviewStatus
+            if status == .confirmed { confirmed += 1 }
+            else if status.needsReview { pending += 1 }
+            else { rejected += 1 }
+            for category in categories {
+                groups[category, default: []].append(row)
+                if status == .confirmed { confirmedCounts[category, default: 0] += 1 }
+            }
         }
-        return song.marks.filter { row in
-            row.kind == tab ||
-            (tab == "emotion" && row.kind == "emotion_turn") || (tab == "groove" && ["groove_hit","groove_summary"].contains(row.kind)) ||
-            (tab == "chord" && ["key", "key_region", "modulation", "local_degree"].contains(row.kind)) ||
-            (tab == "rhythm" && ["rhythm_summary", "tempo"].contains(row.kind)) ||
-            (tab == "melody" && ["melody_summary", "melody_note", "melody_phrase", "melody_motif", "melody_source", "motif_hit"].contains(row.kind)) ||
-            (tab == "event" && row.kind == "insight" && row.fields["category"]?.value == "event")
-        }.sorted { $0.start < $1.start }
+        groups = groups.mapValues { $0.sorted { $0.start < $1.start } }
+        positions = groups.mapValues { items in
+            Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) })
+        }
+    }
+
+    func items(_ tab: String) -> [Mark] { groups[tab] ?? [] }
+    func confirmedCount(_ tab: String) -> Int { confirmedCounts[tab] ?? 0 }
+    func position(_ id: String, in tab: String) -> Int? { positions[tab]?[id] }
+
+    func item(_ id: String, in tab: String) -> Mark? {
+        guard let index = position(id, in: tab) else { return nil }
+        return groups[tab]?[index]
+    }
+}
+
+/// The workspace owns just its current revision. A handoff keeps its own immutable snapshot.
+@MainActor final class CatalogCache {
+    private var current: CatalogIndex?
+
+    func index(for song: SongRecord) -> CatalogIndex {
+        if let current, current.trackID == song.trackID, current.revision == song.revision { return current }
+        let index = CatalogIndex(song)
+        current = index
+        return index
     }
 }
 
@@ -83,6 +136,7 @@ extension Mark {
 struct CatalogSidebar: View {
     let studio: Studio
     let song: SongRecord
+    let catalog: CatalogIndex
     @Binding var tab: String
     @Binding var filter: CatalogFilter
     let onCategory: (String) -> Void
@@ -93,16 +147,17 @@ struct CatalogSidebar: View {
     @State private var expanded: Set<CatalogCategory.Group> = [.structure]
 
     var body: some View {
-        let items = CatalogCategory.items(tab, in: song)
-        let shown = items.filter(filter.includes)
+        let items = catalog.items(tab)
+        let shown = filter == .all ? items : items.filter(filter.includes)
         VStack(spacing: 0) {
             songHeader
             GeometryReader { geometry in
                 VStack(spacing: 0) {
                     directory.frame(height: min(220, geometry.size.height * 0.39))
                     Divider()
-                    resultsHeader(items: items, selected: shown.first { $0.id == studio.selected })
-                    recordList(items: items, shown: shown)
+                    let selected = studio.row.flatMap { catalog.position($0.id, in: tab) != nil && filter.includes($0) ? $0 : nil }
+                    resultsHeader(items: items, selected: selected)
+                    recordList(items: items, shown: shown, selected: selected)
                         .frame(maxHeight: .infinity)
                 }
             }
@@ -163,7 +218,7 @@ struct CatalogSidebar: View {
     }
 
     private func categoryButton(_ category: CatalogCategory) -> some View {
-        let items = CatalogCategory.items(category.id, in: song)
+        let items = catalog.items(category.id)
         return Button { onCategory(category.id) } label: {
             HStack {
                 Label(category.title, systemImage: category.icon)
@@ -190,7 +245,7 @@ struct CatalogSidebar: View {
                 Text(CatalogCategory.title(tab)).font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 Menu {
-                    if let selected { RecordActions(studio: studio, song: song, item: selected, onLocate: onSelect) }
+                    if let selected { RecordActions(studio: studio, catalog: catalog, item: selected, onLocate: onSelect) }
                 } label: {
                     Label("更多操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                 }
@@ -200,7 +255,7 @@ struct CatalogSidebar: View {
                 .accessibilityIdentifier("catalogMoreActions")
             }
             HStack(spacing: 5) {
-                Text("已确认 \(items.filter { $0.reviewStatus == .confirmed }.count)/\(items.count)")
+                Text("已确认 \(catalog.confirmedCount(tab))/\(items.count)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .accessibilityIdentifier("catalogProgress")
                 Spacer(minLength: 0)
@@ -214,7 +269,7 @@ struct CatalogSidebar: View {
         .padding(.horizontal, 12).padding(.top, 9).padding(.bottom, 5)
     }
 
-    @ViewBuilder private func recordList(items: [Mark], shown: [Mark]) -> some View {
+    @ViewBuilder private func recordList(items: [Mark], shown: [Mark], selected: Mark?) -> some View {
         if shown.isEmpty {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -247,22 +302,22 @@ struct CatalogSidebar: View {
         } else {
             ScrollViewReader { proxy in
                 List(selection: Binding(get: { studio.selected }, set: { id in
-                    if let item = shown.first(where: { $0.id == id }) { onSelect(item) }
+                    if let id, let item = catalog.item(id, in: tab), filter.includes(item) { onSelect(item) }
                 })) {
                     ForEach(shown) { item in
                         itemRow(item)
                             .tag(item.id)
                             .id(item.id)
-                            .contextMenu { RecordActions(studio: studio, song: song, item: item, onLocate: onSelect) }
+                            .contextMenu { RecordActions(studio: studio, catalog: catalog, item: item, onLocate: onSelect) }
                     }
                 }
                 .listStyle(.sidebar)
                 .accessibilityIdentifier("catalogRecords")
-                .onDeleteCommand(perform: shown.contains(where: { $0.id == studio.selected && ($0.kind != "section" || song.sections.count > 1) && (!SongRecord.musicalDetailKinds.contains($0.kind) || $0.analysisStale == true) }) ? {
-                    if let id = studio.selected { studio.deleteMark(id) }
+                .onDeleteCommand(perform: selected.map(catalog.canDelete) == true ? {
+                    if let selected { Task { await studio.deleteMark(selected.id) } }
                 } : nil)
-                .onChange(of: studio.selected, initial: true) { _, id in
-                    if let id, shown.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) }
+                .onChange(of: selected?.id, initial: true) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .center) }
                 }
             }
         }
@@ -291,7 +346,7 @@ struct CatalogSidebar: View {
 /// Both menu entry points operate on the record passed in, even if a different row is selected.
 private struct RecordActions: View {
     let studio: Studio
-    let song: SongRecord
+    let catalog: CatalogIndex
     let item: Mark
     let onLocate: (Mark) -> Void
 
@@ -304,8 +359,15 @@ private struct RecordActions: View {
         .disabled(item.end <= item.start)
         Divider()
         Button(item.kind == "section" ? "删除分段" : "删除\(ReviewCard.kindTitles[item.kind] ?? "条目")",
-               systemImage: "trash", role: .destructive) { studio.deleteMark(item.id) }
-            .disabled((item.kind == "section" && song.sections.count < 2) || (SongRecord.musicalDetailKinds.contains(item.kind) && item.analysisStale != true))
+               systemImage: "trash", role: .destructive) { Task { await studio.deleteMark(item.id) } }
+            .disabled(!catalog.canDelete(item))
+    }
+}
+
+private extension CatalogIndex {
+    func canDelete(_ item: Mark) -> Bool {
+        if item.kind == "section" { return items("section").count > 1 }
+        return !SongRecord.musicalDetailKinds.contains(item.kind) || item.analysisStale == true
     }
 }
 

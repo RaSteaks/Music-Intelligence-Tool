@@ -193,11 +193,11 @@ extension SongRecord {
     }
 
     func currentInsightIDs(in ranges: [AnalysisRange]) -> [String] {
-        marks.filter { row in
-            let task = cloudRuns?.first { $0.id == row.fields["label"]?.origin?.runID }?.task
-            if task == .overview || task == .comparison { return false }
-            return row.kind == "insight" && ranges.contains(where: { row.overlaps($0.interval) }) &&
-            ["label", "content"].contains(where: { row.fields[$0]?.value?.isEmpty == false })
+        let excluded = Set((cloudRuns ?? []).lazy.filter { $0.task == .overview || $0.task == .comparison }.map(\.id))
+        return marks.lazy.filter { row in
+            guard row.kind == "insight", ranges.contains(where: { row.overlaps($0.interval) }) else { return false }
+            if let id = row.fields["label"]?.origin?.runID, excluded.contains(id) { return false }
+            return ["label", "content"].contains { row.fields[$0]?.value?.isEmpty == false }
         }.map(\.id).sorted()
     }
 
