@@ -13,9 +13,7 @@ struct TrackGutter: View {
                         ("chord","和弦"),("note","注释"),("event","声部活动与停顿"),("insight","选中解读范围"),
                         ("tempo","局部速度"),("repetition","重复片段"),("pitch","旋律音高"),("groove_hit","鼓与贝斯"),("emotion_turn","听感转折")]
 
-    private var hasBars: Bool {
-        record.marks.lazy.filter { $0.kind == "downbeat" && $0.analysisStale != true }.prefix(2).count > 1
-    }
+    private var hasBars: Bool { !studio.beatTimeline.downbeats.isEmpty }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -31,7 +29,7 @@ struct TrackGutter: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(Tone.pencil.color)
                 .disabled(!hasBars)
-                .help(hasBars ? "切换时间尺：时间或小节" : "结构分析得到小节第一拍后，可以按小节显示时间尺")
+                .help(hasBars ? "切换时间尺：时间或小节" : "在「校拍」中指定小节第一拍，或先进行结构分析")
                 .accessibilityLabel("时间尺单位")
                 .accessibilityValue(bars && hasBars ? "小节" : "时间")
                 .frame(width: CanvasLayout.gutterWidth - 10, height: CanvasLayout.rulerHeight, alignment: .leading)
@@ -96,7 +94,7 @@ struct TrackGutter: View {
     /// Event types present in this record, in lane order.
     private var eventLanes: [String] {
         let types = Set(record.marks.filter { $0.kind == "event" }.compactMap { $0.fields["event_type"]?.value })
-        return ["silence", "vocals", "drums", "bass"].filter(types.contains).map { "event:" + $0 }
+        return ["silence", "vocals", "drums", "bass", "other"].filter(types.contains).map { "event:" + $0 }
     }
 
     /// Hides one event sub-lane. Hiding the last one turns the event track off, so the menu stays truthful.

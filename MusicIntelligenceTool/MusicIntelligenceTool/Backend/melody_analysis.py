@@ -193,7 +193,11 @@ def analyze_melody(audio, offset, duration, vocal_stem=False, mix=None, scratch=
         band = (frequencies >= 4) & (frequencies <= 8)
         total = energy[(frequencies >= 2) & (frequencies <= 9)].sum()
         if total > 0 and energy[band].sum()/total > .6:
-            vibrato.append(float(frequencies[np.flatnonzero(band)[np.argmax(energy[band])]]))
+            # Keep the local evidence for precise replay. A summary median alone
+            # cannot identify which note exhibited periodic modulation.
+            rate = float(frequencies[np.flatnonzero(band)[np.argmax(energy[band])]])
+            note["metrics"]["vibrato_hz"] = rate
+            vibrato.append(rate)
     if vibrato:
         summary["metrics"]["vibrato_hz"] = float(np.median(vibrato))
         summary["fields"]["content"]["suggested"] += " 持续音内存在 4–8 Hz 音高调制线索，需试听区分颤音、乐器调制或提取误差。"

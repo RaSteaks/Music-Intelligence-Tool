@@ -54,7 +54,7 @@ struct AnalysisPreparationSheet: View {
         (studio.song?.marks ?? []).compactMap { row in
             guard row.kind == "lyric", row.start >= scope.range.lowerBound, row.end <= scope.range.upperBound else { return nil }
             guard row.musicEvidence != nil, row.fields["label"]?.value?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty != nil,
-                  !["纯器乐","有演唱但听不清"].contains(row.fields["vocal_state"]?.confirmed ?? "") else { return nil }
+                  !row.excludesSungText else { return nil }
             return row
         }
     }
@@ -104,6 +104,10 @@ struct AnalysisPreparationSheet: View {
                         .accessibilityIdentifier("localAnalysisRangeChoice")
                     }
                     Text(scope.title).monospacedDigit().accessibilityIdentifier("localAnalysisScope")
+                    if studio.song?.beatGridLocked == true, request.jobs.contains(.structure) || request.jobs.contains(.rhythm) {
+                        Label("全曲拍网已锁定，本次分析会保留拍点和小节线。", systemImage: "lock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if scope.source != .track && request.jobs.contains(where: \.requiresWholeTrack) {
                         Text("结构与重复关系始终按整首歌曲分析。").font(.caption).foregroundStyle(.secondary)
                     }

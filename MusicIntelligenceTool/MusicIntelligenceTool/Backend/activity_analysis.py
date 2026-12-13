@@ -56,7 +56,7 @@ def activity_intervals(audio, kind, bpm=None):
 def analyze_activity(source, start, end, stems, scratch, bpm=None):
     rows, warnings, coverage = [], [], []
     inputs = [("silence", "近静音", Path(source))]
-    for name, title in (("vocals", "人声轨"), ("drums", "鼓轨"), ("bass", "贝斯轨")):
+    for name, title in (("vocals", "人声轨"), ("drums", "鼓轨"), ("bass", "贝斯轨"), ("other", "其他伴奏轨")):
         path = stems.get(name)
         if not path or not Path(path).is_file():
             warnings.append(f"缺少{title}，未分析该声部；请先运行结构 · 节拍 · 分轨。")

@@ -74,7 +74,23 @@ final class Studio {
     let externalModels: ExternalModels
     let root: URL
     var song: SongRecord? {
-        didSet { refreshSelection() }
+        didSet {
+            refreshSelection()
+            let timeline = BeatTimeline(song?.marks ?? [], locked: song?.beatGridLocked == true)
+            if timeline != beatTimeline {
+                metronome.reset()
+                beatTimeline = timeline
+                if timeline.beats.isEmpty { metronomeEnabled = false }
+            }
+        }
+    }
+    private(set) var beatTimeline = BeatTimeline([])
+    private let metronome = BeatMetronome()
+    var metronomeEnabled = false {
+        didSet {
+            if metronomeEnabled { scheduleClicks() }
+            else { metronome.reset() }
+        }
     }
     var selected: String? {
         didSet { refreshSelection() }
@@ -133,7 +149,84 @@ final class Studio {
     private var service: Process?
     private var serviceReader: FileHandle?
     private var serviceInput: FileHandle?
-    private var history: [(prior: [Mark], affected: Set<String>)] = []
+    private enum UndoEntry {
+        case marks(prior: [Mark], affected: Set<String>)
+        case grid(GridUndo)
+    }
+    private var history: [UndoEntry] = []
+    // A save revision changes on every undo and edit. Only later worker writes
+    // supersede the measurements captured by earlier grid edits.
+    @ObservationIgnored private var gridAnalysisRevision = 0
+
+    private struct GridUndo {
+        let analysisRevision: Int
+        let points: [Mark]
+        let locked: Bool?
+        var jobs: [String: (status: String?, range: AnalysisRange?, coverage: [AnalysisCoverage]?)] = [:]
+        var changed: [String: (stale: Bool?, barBeat: Double?)] = [:]
+        var splitAttacks = Set<String>()
+        var runs: [String: String] = [:]
+        var batches = Set<String>()
+
+        init(before: SongRecord, after: SongRecord, analysisRevision: Int) {
+            self.analysisRevision = analysisRevision
+            points = before.marks.filter(\.isBeatPoint)
+            locked = before.beatGridLocked
+            for key in ["rhythm", "harmony", "groove"] {
+                if before.status[key] != after.status[key] || before.completedRanges?[key] != after.completedRanges?[key] ||
+                    before.coverage?[key] != after.coverage?[key] {
+                    jobs[key] = (before.status[key], before.completedRanges?[key], before.coverage?[key])
+                }
+            }
+            // Keep the delta by ID, including any single attacks split off
+            // from pairs that straddle the affected beat interval.
+            let kinds: Set<String> = ["chord", "rhythm_summary", "tempo", "groove_hit", "groove_summary"]
+            let previous = Dictionary(uniqueKeysWithValues: before.marks.lazy.filter { kinds.contains($0.kind) }
+                .map { ($0.id, ($0.analysisStale, $0.metrics["bar_beat"])) })
+            for row in after.marks where kinds.contains(row.kind) {
+                if let old = previous[row.id], old.0 != row.analysisStale || old.1 != row.metrics["bar_beat"] {
+                    changed[row.id] = old
+                }
+                if row.kind == "groove_hit", previous[row.id] == nil { splitAttacks.insert(row.id) }
+            }
+            let staleRuns = Set((after.cloudRuns ?? []).filter { $0.status == "待更新" }.map(\.id))
+            for run in before.cloudRuns ?? [] where run.hasCurrentResult && staleRuns.contains(run.id) {
+                runs[run.id] = run.status
+            }
+            for batch in before.cloudBatches ?? [] where batch.status == "完成" && batch.runIDs.contains(where: { runs[$0] != nil }) {
+                batches.insert(batch.id)
+            }
+        }
+
+        func restoreDependents(in record: inout SongRecord) {
+            if !splitAttacks.isEmpty { record.marks.removeAll { splitAttacks.contains($0.id) } }
+            for (key, job) in jobs {
+                record.status[key] = job.status
+                record.completedRanges?[key] = job.range
+                record.coverage?[key] = job.coverage
+            }
+            for i in record.marks.indices {
+                if let old = changed[record.marks[i].id] {
+                    record.marks[i].analysisStale = old.stale
+                    record.marks[i].metrics["bar_beat"] = old.barBeat
+                }
+                guard !runs.isEmpty else { continue }
+                for (key, field) in record.marks[i].fields {
+                    if let origin = field.origin, origin.stale, runs[origin.runID] != nil {
+                        record.marks[i].fields[key]?.origin?.stale = false
+                    }
+                }
+            }
+            // Re-arm only runs invalidated by this edit. The normal save path
+            // verifies their input fingerprints and dependencies before publication.
+            for (i, run) in (record.cloudRuns ?? []).enumerated() where run.status == "待更新" {
+                if let status = runs[run.id] { record.cloudRuns?[i].status = status }
+            }
+            for (i, batch) in (record.cloudBatches ?? []).enumerated() where batch.status == "待更新" && batches.contains(batch.id) {
+                record.cloudBatches?[i].status = "完成"
+            }
+        }
+    }
     private var peakTask: Task<Void, Never>?
     private var cloudTask: Task<Void, Never>?
     var cloudProgress: String?
@@ -216,6 +309,7 @@ final class Studio {
                     var updated = value
                     updated.refreshFiles(owner: path.path)
                     updated.checkSections(owner: record, root: root)
+                    updated.refreshDifferences(owner: record)
                     return updated
                 }
             }
@@ -238,13 +332,17 @@ final class Studio {
                 record.cloudBatches?[index].message = "批次已中断；已完成片段保留，重新运行可复用有效缓存。"
             }
             record.reconcileCloudResults()
-            needsSave = record.versionComparisons != previousVersions || record.schemaVersion < SongRecord.currentSchemaVersion || record.sectionAnalyses == nil || record.status != previousStatus || record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus || record.marks != previousMarks
+            needsSave = record.versionComparisons != previousVersions || record.schemaVersion < SongRecord.currentSchemaVersion ||
+                record.sectionAnalyses == nil || record.harmonyAnalysis == nil || record.status != previousStatus ||
+                record.cloudRuns?.map(\.status) != previousCloudStatus || record.cloudBatches?.map(\.status) != previousBatchStatus ||
+                record.marks != previousMarks
         } else if path == Bundle.main.url(forResource: "Study", withExtension: "wav")?.standardizedFileURL.resolvingSymlinksInPath(),
                   let example = Bundle.main.url(forResource: "Study", withExtension: "json") {
             record.marks = try JSONDecoder().decode(SongRecord.self, from: Data(contentsOf: example)).marks
         }
         // Save only when recovery or a legacy result upgrade changed the record.
         if needsSave { try record.save(in: root) }
+        metronomeEnabled = false
         player?.stop()
         player = audio
         song = record
@@ -262,6 +360,7 @@ final class Studio {
         zoom = 1
         selection = nil
         history = []
+        gridAnalysisRevision = 0
         peaks = []
         peakTask?.cancel()
         peakTask = Task { [weak self] in
@@ -337,7 +436,11 @@ final class Studio {
     func seek(_ t: Double) {
         cursor = max(0, min(song?.duration ?? 0, t))
         // A paused scrub only moves the editor cursor. Position the decoder once when playback starts.
-        if playing { player?.currentTime = cursor }
+        if playing {
+            metronome.reset()
+            player?.currentTime = cursor
+            scheduleClicks()
+        }
     }
     func markPoint(_ edge: CueEdge) {
         guard song != nil else { return }
@@ -369,12 +472,24 @@ final class Studio {
     }
     func togglePlayback() {
         guard let player else { return }
-        if playing { cursor = player.currentTime; player.pause(); playing = false }
+        if playing { cursor = player.currentTime; player.pause(); playing = false; metronome.reset() }
         else {
             if loop, let range = loopRange, !range.contains(cursor) { seek(range.lowerBound) }
             if cursor >= player.duration { seek(0) }
             player.currentTime = cursor
             playing = player.play()
+            scheduleClicks()
+        }
+    }
+    private func scheduleClicks() {
+        guard metronomeEnabled, playing, let player else { return }
+        var end = player.duration
+        if loop, let range = loopRange, range.lowerBound < range.upperBound { end = min(end, range.upperBound) }
+        do {
+            try metronome.update(player: player, grid: beatTimeline, until: end)
+        } catch {
+            metronomeEnabled = false
+            notice = error.localizedDescription
         }
     }
     var loopRange: ClosedRange<Double>? { auditionRange ?? selection ?? row?.timeRange }
@@ -397,18 +512,20 @@ final class Studio {
         guard playing, let player else { return }
         if loop, let r = loopRange, r.upperBound > r.lowerBound,
            !player.isPlaying || player.currentTime >= r.upperBound { seek(r.lowerBound); player.play() }
-        else if !player.isPlaying { playing = false; seek(0) }
+        else if !player.isPlaying { playing = false; metronome.reset(); seek(0) }
         else { cursor = player.currentTime }
+        scheduleClicks()
     }
     func chooseStem(_ name: String) {
         guard let song, let path = name == "原曲" ? song.path : song.stems[name] else { return }
         do {
             let next = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: path))
             next.currentTime = position
+            metronome.reset()
             player?.stop()
             player = next
             stem = name
-            if playing { playing = next.play() }
+            if playing { playing = next.play(); scheduleClicks() }
         } catch { notice = error.localizedDescription }
     }
 
@@ -438,8 +555,15 @@ final class Studio {
         await beginWrite()
         defer { endWrite() }
         guard var current = song else { throw StudioError.message("歌曲已关闭。") }
+        let previousStatus = current.status
         try await update(&current)
-        return try await persist(current)
+        let saved = try await persist(current)
+        if [AnalysisJob.structure, .rhythm, .harmony, .groove].contains(where: {
+            $0 == activeJob || previousStatus[$0.rawValue] != saved.status[$0.rawValue]
+        }) {
+            gridAnalysisRevision = saved.revision
+        }
+        return saved
     }
 
     /// A no-op is safe to continue from, but a failed save must leave any draft open.
@@ -475,20 +599,49 @@ final class Studio {
         }
         do {
             try await persist(current)
-            history.append((prior, changed))
+            history.append(.marks(prior: prior, affected: changed))
             return true
         } catch { notice = error.localizedDescription; return false }
     }
+    func editBeatGrid(_ edit: BeatEdit) async {
+        await beginWrite()
+        defer { endWrite() }
+        guard let previous = song else { return }
+        var current = previous
+        // A grid includes the absence of deleted beats. Restore all its points together
+        // on undo, even if an unlocked analysis has since produced different IDs.
+        do {
+            try current.editBeats(edit)
+            current.invalidateBeatDependents(previous: beatTimeline)
+            let saved = try await persist(current)
+            history.append(.grid(GridUndo(before: previous, after: saved, analysisRevision: gridAnalysisRevision)))
+            visibleKinds.formUnion(["beat", "downbeat"])
+            if !playing, case .move(_, let time) = edit { seek(time) }
+        } catch { notice = error.localizedDescription }
+    }
+
     /// Returns whether an edit was actually undone, so the caller can confirm it.
     @discardableResult func undo() async -> Bool {
         await beginWrite()
         defer { endWrite() }
         guard let entry = history.last, var current = song else { return false }
-        current.marks.removeAll { entry.affected.contains($0.id) }
-        current.marks += entry.prior
-        if let song, entry.prior.contains(where: { $0.kind == "event" }) ||
-            song.marks.contains(where: { entry.affected.contains($0.id) && $0.kind == "event" }) {
-            current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
+        switch entry {
+        case .marks(let prior, let affected):
+            current.marks.removeAll { affected.contains($0.id) }
+            current.marks += prior
+            if let song, prior.contains(where: { $0.kind == "event" }) ||
+                song.marks.contains(where: { affected.contains($0.id) && $0.kind == "event" }) {
+                current.invalidateMelody(afterVocalActivity: song.melodyVocalActivity)
+            }
+        case .grid(let grid):
+            current.marks.removeAll { $0.isBeatPoint }
+            current.marks += grid.points
+            current.beatGridLocked = grid.locked
+            if grid.analysisRevision == gridAnalysisRevision {
+                grid.restoreDependents(in: &current)
+            } else {
+                current.invalidateBeatDependents(previous: beatTimeline)
+            }
         }
         do {
             try await persist(current)
@@ -680,7 +833,6 @@ final class Studio {
             switch job {
             case .alignment: return record.marks.filter { $0.kind == "lyric" && $0.start >= bounds.lowerBound && $0.end <= bounds.upperBound }
             case .melody: return record.marks.filter { $0.kind == "melody_source" && $0.overlaps(scope) }
-            case .groove: return record.marks.filter { ["beat","rhythm_beat","downbeat"].contains($0.kind) && $0.overlaps(scope) }
             default: return []
             }
         }
@@ -694,6 +846,25 @@ final class Studio {
         }
         let previousActivity = sourceActivity(doc)
         let scope = bounds.lowerBound..<bounds.upperBound
+        if job == .rhythm || job == .harmony || job == .groove {
+            let before = BeatTimeline(doc.marks, locked: doc.beatGridLocked == true)
+            let after = BeatTimeline(current.marks, locked: current.beatGridLocked == true)
+            // Groove pairing uses neighbours outside the requested range. A bar-only
+            // edit must not discard an unrelated chord analysis still in flight.
+            if job == .groove && (before.beats != after.beats || before.downbeats != after.downbeats) {
+                current.invalidateAnalysis(.groove, in: scope)
+                return
+            }
+            let trackingChanged = doc.beatGridLocked != current.beatGridLocked || before.beatKind != after.beatKind
+            if job == .rhythm && (trackingChanged || before.beats != after.beats || before.downbeats != after.downbeats) {
+                current.invalidateAnalysis(.rhythm, kinds: ["tempo", "rhythm_summary"], in: scope)
+                return
+            }
+            if job == .harmony && before.harmonyBeats(in: scope) != after.harmonyBeats(in: scope) {
+                current.invalidateAnalysis(.harmony, kinds: ["chord"], in: scope)
+                return
+            }
+        }
         guard sourceMarks == inputMarks(current), previousActivity == sourceActivity(current) else {
             current.invalidateAnalysis(job, in: scope)
             return
@@ -1282,5 +1453,5 @@ final class Studio {
         endWrite()
     }
 
-    func stop() { cancel(); cancelCloud(); peakTask?.cancel(); stopService(); modelEnvironment.cancel(); player?.stop() }
+    func stop() { cancel(); cancelCloud(); peakTask?.cancel(); stopService(); modelEnvironment.cancel(); metronome.reset(); player?.stop() }
 }

@@ -8,6 +8,10 @@ xcrun swiftc -parse-as-library -swift-version 5 \
   MusicIntelligenceTool/MusicIntelligenceTool/MotifSearch.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/VersionComparison.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/SongRecord.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/BeatTimeline.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/BeatMetronome.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/HarmonyDetail.swift \
+  MusicIntelligenceTool/MusicIntelligenceTool/MusicNotationExport.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/CloudRecord.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/WholeSongListening.swift \
   MusicIntelligenceTool/MusicIntelligenceTool/CloudPlanning.swift \

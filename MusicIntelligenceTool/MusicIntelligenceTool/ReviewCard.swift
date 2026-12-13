@@ -34,7 +34,8 @@ struct ReviewCard: View {
         }
         let meaning = row.kind == "lyric" || (row.kind == "note" && row.label == "听感转折") || row.fields["lyric_meaning"] != nil
         let contrast = (row.kind == "emotion_turn" && (row.fields["lyric_meaning"] != nil || row.fields["contrast"] != nil)) || (row.kind == "note" && row.label == "听感转折")
-        return ["label", "mood", "content"] + (meaning ? ["lyric_meaning"] : []) + (contrast ? ["contrast"] : []) + ["degree", "meter", "groove"].filter { row.fields[$0] != nil }
+        let extra = ["degree", "meter", "groove", "part_role"].filter { row.fields[$0] != nil || (row.kind == "rhythm_summary" && $0 == "meter") }
+        return ["label", "mood", "content"] + (meaning ? ["lyric_meaning"] : []) + (contrast ? ["contrast"] : []) + extra
     }
     private func fieldTitle(_ key: String) -> String {
         switch key {
@@ -46,13 +47,14 @@ struct ReviewCard: View {
         case "degree": row.kind == "local_degree" ? "局部级数" : "整体参照级数"
         case "lyric_meaning": "歌词表达"
         case "contrast": "听到的词乐反差"
-        case "meter": "拍号线索"
+        case "meter": "拍号线索 · 记谱时填写如 4/4"
+        case "part_role": "声部作用"
         case "groove": "律动线索"
         default: key
         }
     }
     private var editableTimes: Bool {
-        ["section", "lyric", "word", "key_region", "emotion_turn", "note", "insight", "event", "melody_note", "repetition"].contains(row.kind)
+        ["section", "lyric", "word", "chord", "key_region", "emotion_turn", "note", "insight", "event", "melody_note", "repetition"].contains(row.kind)
     }
 
     var body: some View {
@@ -69,6 +71,11 @@ struct ReviewCard: View {
                 .onExitCommand(perform: loadTimes)
                 if timeDraft {
                     Button("还原起止时间", action: loadTimes).buttonStyle(.link).font(.caption).disabled(savingTimes)
+                } else if row.startConfirmed && row.endConfirmed {
+                    Label("起止时间已确认", systemImage: "checkmark").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button("确认现有起止时间") { Task { await applyTimes() } }
+                        .buttonStyle(.link).font(.caption).disabled(savingTimes)
                 }
             }
             if row.kind == "section" {
@@ -300,7 +307,9 @@ struct ReviewCard: View {
         timeDraft = startText != String(format: "%.3f", row.start) || endText != String(format: "%.3f", row.end)
     }
     private func applyTimes() async {
-        guard let a = Double(startText), let b = Double(endText),
+        // Accepting unchanged text must keep sub-millisecond precision, especially at shared boundaries.
+        guard let a = startText == String(format: "%.3f", row.start) ? row.start : Double(startText),
+              let b = endText == String(format: "%.3f", row.end) ? row.end : Double(endText),
               a >= 0, b <= song.duration, row.kind == "note" ? a <= b : a < b else {
             studio.notice = "请输入歌曲时长内的有效起止时间。"; return
         }
@@ -315,18 +324,34 @@ struct ReviewCard: View {
                 throw StudioError.message("当前条目已被新结果替换，请重新选择后校对。")
             }
             if row.kind == "section" {
-                if let previous = doc.sections.last(where: { $0.end == row.start }), a != row.start {
-                    doc.moveBoundary(left: previous.id, to: a)
+                let previous = doc.sections.last { $0.end == row.start }
+                let next = doc.sections.first { $0.start == row.end }
+                guard (previous.map { a > $0.start } ?? (a == row.start)),
+                      (next.map { b < $0.end } ?? (b == row.end)) else {
+                    throw StudioError.message("段落不能越过相邻段落，首尾边界须保留在歌曲两端。")
                 }
-                if b != row.end { doc.moveBoundary(left: row.id, to: b) }
+                // Expand before contracting so moving both edges beyond the old interval works.
+                if b > row.end { doc.moveBoundary(left: row.id, to: b) }
+                if let previous { doc.moveBoundary(left: previous.id, to: a) }
+                if b <= row.end { doc.moveBoundary(left: row.id, to: b) }
+                doc.marks[i].startConfirmed = true
+                doc.marks[i].endConfirmed = true
             } else {
                 doc.marks[i].start = a; doc.marks[i].end = b
+                // Measurements describe the original analysis window. Confirmation
+                // in place keeps them, retiming a note or chord invalidates them.
+                if a != row.start || b != row.end {
+                    if row.kind == "melody_note" { doc.marks[i].metrics.removeValue(forKey: "vibrato_hz") }
+                    if row.kind == "chord" { doc.marks[i].metrics.removeValue(forKey: "bass_pc") }
+                }
                 if doc.marks[i].relation != nil {
                     // Timeline queries and the inspector share the relation's first occurrence.
                     doc.marks[i].relation?.ranges[0] = AnalysisRange(start: a, end: b)
                 }
                 doc.marks[i].startConfirmed = true; doc.marks[i].endConfirmed = true
-                if row.kind == "lyric" { doc.invalidateWords(from: min(a,row.start), to: max(b,row.end)) }
+                if row.kind == "lyric", a != row.start || b != row.end {
+                    doc.invalidateWords(from: min(a,row.start), to: max(b,row.end))
+                }
             }
         }
         if saved, let updated = studio.row, updated.id == row.id {
@@ -338,6 +363,9 @@ struct ReviewCard: View {
 
     static func metricText(_ key: String, value: Double) -> String {
         if key.hasPrefix("mean_") { return "区间均值 · " + metricText(String(key.dropFirst(5)), value: value) }
+        if let name = ["low_share": "低频占比", "mid_share": "中频占比", "high_share": "高频占比", "side_share": "侧声道能量占比"][key] {
+            return name + String(format: " %.1f%%", value * 100)
+        }
         let descriptions = [
             "bar_beat": ("小节内拍位", "拍"), "beat_phase": ("拍内位置", "拍"), "beat_start_s": ("参考拍起点", "秒"),
             "drum_s": ("鼓轨起音", "秒"), "bass_s": ("贝斯轨起音", "秒"), "drums_count": ("鼓轨起音数", "次"),
@@ -534,8 +562,9 @@ private struct FieldRow: View {
                     let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
                     doc.marks[i].fields[key, default: ReviewedText()].hint = text.isEmpty ? nil : text
                 } else {
+                    let wasChanged = doc.marks[i].fields[key]?.value != value
                     doc.marks[i].fields[key, default: ReviewedText()].confirmed = value
-                    if row.kind == "lyric" && key == "label" { doc.invalidateWords(from: row.start, to: row.end) }
+                    if row.kind == "lyric" && key == "label" && wasChanged { doc.invalidateWords(from: row.start, to: row.end) }
                 }
             }
             // A background save can finish after the user has moved to a different record.

@@ -11,9 +11,14 @@ def analyze_rhythm(audio, offset, duration, record):
     onset = librosa.onset.onset_strength(S=librosa.power_to_db(power), sr=sr, hop_length=hop)
     attacks = librosa.onset.onset_detect(onset_envelope=onset, sr=sr, hop_length=hop, units="time")
     saved = record.get("marks", [])
-    beats = np.array(sorted({row["start"] for row in saved if row["kind"] == "beat" and offset <= row["start"] < offset + duration}))
+    beats = np.array(sorted({row["start"] for row in saved if row["kind"] == "beat"
+                             and not row.get("analysisStale") and offset <= row["start"] < offset + duration}))
     rows, warnings = [], []
-    source = "All-In-One beats / interval statistics"
+    locked = record.get("beatGridLocked")
+    source = "已锁定拍网 / 拍间统计" if locked else "已保存拍点 / 拍间统计"
+    # A sparse locked grid can be intentional, including a passage without a pulse.
+    if locked and len(beats) < 5:
+        return {"marks": [], "warnings": ["选区内的锁定拍点不足五个，保留拍网，速度统计留空。"]}
     if len(beats) < 5:
         if len(attacks) < 5 or np.max(onset) < 1e-6:
             return {"marks": [], "warnings": ["未检出足够的稳定起音，节奏结果留空。"]}
@@ -58,7 +63,8 @@ def analyze_rhythm(audio, offset, duration, record):
     # mark() copies metrics, so publish phase statistics explicitly.
     summary["metrics"].update(metrics)
 
-    downbeats = sorted(row["start"] for row in saved if row["kind"] == "downbeat" and offset <= row["start"] <= offset + duration)
+    downbeats = sorted(row["start"] for row in saved if row["kind"] == "downbeat"
+                       and not row.get("analysisStale") and offset <= row["start"] <= offset + duration)
     counts = [int(np.count_nonzero((beats >= lo - .03) & (beats < hi - .03))) for lo, hi in zip(downbeats, downbeats[1:])]
     counts = [value for value in counts if 2 <= value <= 12]
     meter_source = "小节第一拍间的拍点计数"

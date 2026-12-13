@@ -35,6 +35,7 @@ struct MusicalDetailCard: View {
                 Text("整体参照调 · \(key) · \(timeRangeText(start...end))").font(.caption)
             }
             linked("局部级数", kind: "local_degree")
+            HarmonyDetail(song: song, chord: row, onAudition: { studio.audition($0) })
         case "local_degree":
             Text("局部参照调 · " + (row.fields["degree_key"]?.value ?? "待核对"))
             ForEach(song.marks.filter { row.relatedIDs?.contains($0.id) == true }) { ref in
@@ -160,7 +161,7 @@ private struct GroovePattern: View {
         let end = min(song.duration, focus.kind == "groove_hit" ? focus.end+0.9 : focus.end)
         if start < end {
             let hits = song.marks.filter { $0.kind == "groove_hit" && $0.analysisStale != true && $0.start >= start && $0.start < end }
-            let beats = song.marks.filter { ($0.kind == "beat" || $0.kind == "rhythm_beat") && $0.musicEvidence != nil && $0.start >= start && $0.start < end }
+            let beats = studio.beatTimeline.beats.filter { $0 >= start && $0 < end }
             HStack {
                 VStack(alignment: .leading) { Text("鼓"); Text("贝斯") }.font(.caption)
                 GeometryReader { geometry in
@@ -168,8 +169,8 @@ private struct GroovePattern: View {
                         func x(_ t: Double) -> CGFloat { (t-start)/(end-start)*size.width }
                         for beat in beats {
                             var line = Path()
-                            line.move(to: CGPoint(x: x(beat.start), y: 0))
-                            line.addLine(to: CGPoint(x: x(beat.start), y: size.height))
+                            line.move(to: CGPoint(x: x(beat), y: 0))
+                            line.addLine(to: CGPoint(x: x(beat), y: size.height))
                             context.stroke(line, with: .color(.secondary.opacity(0.35)), lineWidth: 1)
                         }
                         for hit in hits {

@@ -104,15 +104,17 @@ def analyze_music(path: str) -> dict[str, object]:
 
 @server.tool()
 def get_music_overview(track_id: str) -> dict[str, object]:
-    """Return revision, statuses, coverage and section, mood, loudness, rhythm, melody and repetition
+    """Return revision, beat grid lock, statuses, coverage and section, mood, loudness, rhythm, melody and repetition
     summaries. whole_song_analyses is keyed by batch ID and includes original-audio
     coverage, finding IDs, missing ranges and questions for optional stem verification."""
     song = read_song(track_id)
     sections = sorted((m for m in song["marks"] if m["kind"] == "section"), key=lambda r: r["start"])
     return {"track_id": track_id, "revision": song["revision"], "duration_s": song["duration"],
             "bpm": song.get("bpm"), "key": song.get("key"), "status": song["status"],
+            "beat_grid_locked": song.get("beatGridLocked", False),
             "sections": [item for m in sections if (item := effective(m)) is not None],
             "section_analyses": song.get("sectionAnalyses") or {},
+            "harmony_analysis": song.get("harmonyAnalysis") or [],
             "whole_song_analyses": song.get("wholeSongAnalyses") or {},
             "emotions": [item for m in song["marks"] if m["kind"] == "emotion" and (item := effective(m)) is not None],
             "insights": [item for m in song["marks"] if m["kind"] == "insight" and (item := effective(m)) is not None],

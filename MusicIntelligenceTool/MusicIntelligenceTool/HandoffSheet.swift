@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// The preview, JSON, copy, and send actions all use the revision captured when the sheet opened.
+/// All previews and exports use the revision captured when the sheet opened.
 struct HandoffSheet: View {
     let studio: Studio
     let song: SongRecord
     let catalog: CatalogIndex
+    var onReview: (Mark) -> Void = { _ in }
     let onCopy: () -> Bool
     let onExported: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var category = "section"
+    @State private var professional = false
 
     var body: some View {
         let groups = CatalogCategory.all.map { (category: $0, items: catalog.items($0.id)) }
@@ -25,55 +27,67 @@ struct HandoffSheet: View {
                 Text("第 \(song.revision) 版 · \(durationText(song.duration))")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            Text("目录条目 · 已确认 \(catalog.confirmed) · 待核对 \(catalog.pending) · 已拒绝 \(catalog.rejected)")
-                .font(.callout.monospacedDigit()).accessibilityIdentifier("deliveryReviewCounts")
-            HStack {
-                Picker("预览内容", selection: $category) {
-                    ForEach(groups, id: \.category.id) { group in
-                        Text("\(group.category.title) · \(group.items.count) 条").tag(group.category.id)
-                    }
-                }
-                .fixedSize().accessibilityIdentifier("deliveryCategory")
-                Spacer()
+            Picker("交付方式", selection: $professional) {
+                Text("完整记录与 AI 交接").tag(false)
+                Text("乐谱、歌词与报告").tag(true)
+            }.labelsHidden().pickerStyle(.segmented)
+            if professional {
+                ProfessionalExportView(song: song, onReview: onReview, onExported: onExported)
+            } else {
+                archive(groups)
             }
-            Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    let items = groups.first { $0.category.id == category }?.items ?? groups.first?.items ?? []
-                    ForEach(items) { row in
-                        preview(row)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("deliveryPreview")
-            Divider()
-            Text("导出和分享包含本版完整记录，包括尚待核对的内容与分析来源。发送使用本机 Claude Code Channel。")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("关闭", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Spacer(minLength: 8)
-                Button("复制交接文本") { if onCopy() { dismiss() } }
-                Button("发送给 Claude Code") {
-                    Task { await studio.sendToAgent(song) }
-                    dismiss()
-                }
-                .disabled(studio.sendingToAgent)
-                .accessibilityIdentifier("sendToAgent")
-                Button("导出 JSON…") {
-                    if let url = studio.exportJSON(song) {
-                        onExported(url)
-                        dismiss()
-                    }
-                }
-                .buttonStyle(.borderedProminent).accessibilityIdentifier("exportJSON")
-            }
-            .controlSize(.small)
         }
         .padding(20)
-        .frame(width: 560, height: 450)
+        .frame(width: 620, height: 510)
+    }
+
+    @ViewBuilder private func archive(_ groups: [(category: CatalogCategory, items: [Mark])]) -> some View {
+        Text("目录条目 · 已确认 \(catalog.confirmed) · 待核对 \(catalog.pending) · 已拒绝 \(catalog.rejected)")
+            .font(.callout.monospacedDigit()).accessibilityIdentifier("deliveryReviewCounts")
+        HStack {
+            Picker("预览内容", selection: $category) {
+                ForEach(groups, id: \.category.id) { group in
+                    Text("\(group.category.title) · \(group.items.count) 条").tag(group.category.id)
+                }
+            }
+            .fixedSize().accessibilityIdentifier("deliveryCategory")
+            Spacer()
+        }
+        Divider()
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                let items = groups.first { $0.category.id == category }?.items ?? groups.first?.items ?? []
+                ForEach(items) { row in
+                    preview(row)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("deliveryPreview")
+        Divider()
+        Text("导出和分享包含本版完整记录，包括尚待核对的内容与分析来源。发送使用本机 Claude Code Channel。")
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        HStack {
+            Button("关闭", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Spacer(minLength: 8)
+            Button("复制交接文本") { if onCopy() { dismiss() } }
+            Button("发送给 Claude Code") {
+                Task { await studio.sendToAgent(song) }
+                dismiss()
+            }
+            .disabled(studio.sendingToAgent)
+            .accessibilityIdentifier("sendToAgent")
+            Button("导出 JSON…") {
+                if let url = studio.exportJSON(song) {
+                    onExported(url)
+                    dismiss()
+                }
+            }
+            .buttonStyle(.borderedProminent).accessibilityIdentifier("exportJSON")
+        }
+        .controlSize(.small)
     }
 
     private func preview(_ row: Mark) -> some View {

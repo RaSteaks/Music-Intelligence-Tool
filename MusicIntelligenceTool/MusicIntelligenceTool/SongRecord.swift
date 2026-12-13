@@ -56,9 +56,7 @@ struct Mark: Codable, Identifiable, Equatable {
         let content = fields["content"]
         let field = kind == "insight" && (content?.confirmed != nil || content?.suggested != nil) ? content : fields["label"]
         let hasText = field?.confirmed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        let noteHasContent = kind == "note" && fields["content"]?.confirmed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        let vocalState = fields["vocal_state"]?.confirmed
-        if hasText || noteHasContent || (kind == "lyric" && (vocalState == "纯器乐" || vocalState == "有演唱但听不清")) {
+        if hasText || hasConfirmedNoteContent || (kind == "lyric" && excludesSungText) {
             return .confirmed
         }
         if analysisStale == true || field?.origin?.stale == true { return .stale }
@@ -244,6 +242,8 @@ struct SongRecord: Codable {
     var marks: [Mark] = []
     var status: [String: String] = [:]
     var bpm: Double?
+    /// Missing on older recordings. Lock the complete grid, including deliberate gaps.
+    var beatGridLocked: Bool?
     var key: String?
     var stems: [String: String] = [:]
     var cloudRuns: [CloudRun]?
@@ -252,6 +252,7 @@ struct SongRecord: Codable {
     var coverage: [String: [AnalysisCoverage]]?
     var completedRanges: [String: AnalysisRange]?
     var sectionAnalyses: [String: SectionAnalysis]?
+    var harmonyAnalysis: [HarmonyReading]?
     var versionComparisons: [VersionComparison]?
     var wholeSongAnalyses: [String: WholeSongAnalysis]?
 
@@ -356,7 +357,8 @@ struct SongRecord: Codable {
         let lyrics = job == .alignment ? marks.filter { $0.kind == "lyric" } : []
         // WhisperX only processes complete lines. A selection can cut across a neighbouring lyric.
         let partialLines = Set(lyrics.filter { $0.overlaps(range) && ($0.start < range.lowerBound || $0.end > range.upperBound) }.map(\.id))
-        let kinds = job.kinds
+        let keepGrid = beatGridLocked == true && (job == .structure || job == .rhythm)
+        let kinds = keepGrid ? job.kinds.subtracting(["beat", "downbeat", "rhythm_beat"]) : job.kinds
         let existing = marks.filter { row in
             guard kinds.contains(row.kind), row.measuredIn(range) else { return false }
             if row.kind == "word", !partialLines.isEmpty, let owner = row.owningLyricID(in: lyrics) { return !partialLines.contains(owner) }
@@ -374,12 +376,19 @@ struct SongRecord: Codable {
         // Whole-range summaries and phrases cannot be trimmed this way.
         let splittable: Set<String> = ["event", "chord", "melody_note", "pitch", "tempo"]
         let remaining = existing.filter { splittable.contains($0.kind) && !$0.reviewed }.flatMap { old -> [Mark] in
+            guard old.start < range.lowerBound || old.end > range.upperBound else { return [] }
             var pieces: [Mark] = []
-            if old.start < range.lowerBound { var left = old; left.end = range.lowerBound; pieces.append(left) }
-            if old.end > range.upperBound { var right = old; right.id = UUID().uuidString; right.start = range.upperBound; pieces.append(right) }
+            // A periodicity estimate belongs to the original whole note, not
+            // to either side of a selection cut out of it.
+            var remainder = old
+            if old.kind == "melody_note" { remainder.metrics.removeValue(forKey: "vibrato_hz") }
+            if old.start < range.lowerBound { var left = remainder; left.end = range.lowerBound; pieces.append(left) }
+            if old.end > range.upperBound { var right = remainder; right.id = UUID().uuidString; right.start = range.upperBound; pieces.append(right) }
             return pieces
         }
-        marks.removeAll { existingIDs.contains($0.id) && !$0.reviewed
+        // Unlocking explicitly lets the next structure run replace manual points too.
+        // Point events have no interval overlap, so the generic review merger cannot deduplicate them.
+        marks.removeAll { existingIDs.contains($0.id) && (!$0.reviewed || $0.isBeatPoint)
             && !(keepSections && $0.kind == "section") && !(job == .harmony && !full && $0.kind == "key") }
         marks += remaining
         if job == .groove {
@@ -388,11 +397,13 @@ struct SongRecord: Codable {
                 marks[i].analysisStale = true
             }
             marks += existing.compactMap { row in
-                if row.reviewed && (row.analysisStale == true || row.source == "user") { return nil }
+                // A previous grid correction already split off any valid attack.
+                if row.analysisStale == true || (row.reviewed && row.source == "user") { return nil }
                 return row.grooveRemainder(outside: range)
             }
         }
         for item in result.marks where item.start >= range.lowerBound && item.start < range.upperBound {
+            if keepGrid && item.isBeatPoint { continue }
             var row = item
             row.end = min(row.end, range.upperBound)
             if let prior = wordPredecessors[item.id] {
@@ -446,16 +457,19 @@ struct SongRecord: Codable {
                 invalidateAnalysis(.events)
                 invalidateAnalysis(.melody)
             }
-            for dependent in [AnalysisJob.rhythm, .harmony, .repetition] { invalidateAnalysis(dependent) }
+            if !keepGrid { invalidateAnalysis(.rhythm) }
+            for dependent in [AnalysisJob.harmony, .repetition] { invalidateAnalysis(dependent) }
             if sections.isEmpty {
                 marks.append(Mark(kind: "section", start: 0, end: duration, source: "initial"))
             }
         }
         if job == .harmony && full { key = result.key }
         if job == .events { invalidateMelody(afterVocalActivity: previousActivity) }
-        if job == .rhythm, !marks.contains(where: { $0.kind == "beat" }), oldRhythmBeats != marks.filter({ $0.kind == "rhythm_beat" }).map(\.start) {
-            invalidateAnalysis(.harmony)
-            invalidateAnalysis(.groove)
+        if job == .rhythm, oldRhythmBeats.sorted() != marks.filter({ $0.kind == "rhythm_beat" }).map(\.start).sorted() {
+            // Chord decoding can fall back within a sparse selection. Groove
+            // chooses one grid for the entire recording.
+            invalidateAnalysis(.harmony, kinds: ["chord"], in: range)
+            if !marks.contains(where: { $0.kind == "beat" && $0.analysisStale != true }) { invalidateAnalysis(.groove) }
         }
         if warnings == nil { warnings = [:] }
         warnings?[job.rawValue] = result.warnings ?? []
@@ -477,9 +491,21 @@ struct SongRecord: Codable {
         status[job.rawValue] = "待更新"
         completedRanges?.removeValue(forKey: job.rawValue)
         if job == .harmony && (kinds == nil || kinds?.contains("key") == true) { key = nil }
+        var survivingAttacks: [Mark] = []
         for index in marks.indices where (kinds ?? job.kinds).contains(marks[index].kind) && marks[index].source != "user" {
-            if range.map({ marks[index].overlaps($0) }) ?? true { marks[index].analysisStale = true }
+            if let range {
+                let row = marks[index]
+                guard row.measuredIn(range) else { continue }
+                // Each attack is a point. Expiring a pair must not erase the
+                // opposite stem's attack in a window still reported as measured.
+                if row.analysisStale != true, var kept = row.grooveRemainder(outside: range) {
+                    kept.id = UUID().uuidString
+                    survivingAttacks.append(kept)
+                }
+            }
+            marks[index].analysisStale = true
         }
+        marks += survivingAttacks
         let previous = coverage?[job.rawValue] ?? []
         coverage?[job.rawValue] = range.map { scope in previous.flatMap { $0.excluding(scope) } } ?? []
     }
@@ -546,7 +572,7 @@ struct SongRecord: Codable {
                 (category == "summary" && row.fields["content"]?.origin?.evidenceIDs.contains(section.id) == true)
         }
         return SectionAnalysis(summary: scoped.summary(for: section),
-                               metrics: scoped.sectionMetrics(in: [range], includingEmotion: true),
+                               metrics: scoped.sectionMetrics(in: [range], includingEmotion: true, includingArrangement: true),
                                emotionWindowIDs: windows.map(\.id), insightIDs: insights.map(\.id))
     }
 
@@ -605,6 +631,9 @@ struct SongRecord: Codable {
             let reconciled = next.marks
             next.refreshMusicalDetails()
             if next.marks != reconciled { next.reconcileCloudResults() }
+        }
+        if next.harmonyAnalysis == nil || editedSections?.isEmpty != true {
+            next.harmonyAnalysis = next.harmonyReadings()
         }
         if let entries = next.versionComparisons {
             next.versionComparisons = entries.map { entry in

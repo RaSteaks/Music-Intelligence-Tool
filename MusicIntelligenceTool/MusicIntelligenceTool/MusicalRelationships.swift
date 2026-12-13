@@ -1,17 +1,36 @@
 import Foundation
 
 extension Mark {
+    // Energy measurements are usable only while the event is accepted. Older
+    // records may omit the label entirely. An explicit clear is different.
+    var activeEventSource: String? {
+        guard kind == "event", analysisStale != true else { return nil }
+        if let label = fields["label"], label.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { return nil }
+        return fields["event_type"]?.value
+    }
+
+    var excludesSungText: Bool {
+        let state = fields["vocal_state"]?.confirmed
+        return state == "纯器乐" || state == "有演唱但听不清"
+    }
+
+    var hasConfirmedNoteContent: Bool {
+        kind == "note" && fields["content"]?.confirmed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     /// Human timing and text survive invalidation independently of measured pitches and other metrics.
     var musicEvidence: Mark? {
         if analysisStale != true {
-            if let label = fields["label"], label.value?.isEmpty != false { return nil }
+            if let label = fields["label"], label.value?.isEmpty != false, !hasConfirmedNoteContent { return nil }
             return self
         }
         guard startConfirmed && endConfirmed else { return nil }
-        if let label = fields["label"], label.confirmed?.isEmpty != false { return nil }
+        if let label = fields["label"], label.confirmed?.isEmpty != false, !hasConfirmedNoteContent { return nil }
         var evidence = self
         evidence.metrics = [:]
-        evidence.fields = fields.filter { $0.value.confirmed != nil }
+        evidence.fields = fields.compactMapValues { field in
+            field.confirmed.map { ReviewedText(confirmed: $0) }
+        }
         return evidence
     }
 
@@ -75,6 +94,57 @@ private struct BeatGrid {
 }
 
 extension SongRecord {
+    // A rerun can leave both a fully reviewed note/chord and a replacement
+    // suggestion with slightly different boundaries. Keep both in the archive,
+    // but never let the latter play or print over the user's interval.
+    var supersededMusicIDs: Set<String> {
+        var ignored = Set<String>()
+        for kind in ["melody_note", "chord"] {
+            let entries = marks.filter { $0.kind == kind && $0.start < $0.end }
+            let confirmed = entries.filter {
+                $0.startConfirmed && $0.endConfirmed &&
+                $0.fields["label"]?.confirmed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            }
+            guard !confirmed.isEmpty else { continue }
+            let protected = Self.mergedRanges(confirmed.map { AnalysisRange(start: $0.start, end: $0.end) })
+            let ends = protected.map(\.end)
+            let reviewed = Set(confirmed.map(\.id))
+            for row in entries where !reviewed.contains(row.id) && row.analysisStale != true {
+                let i = ends.partitionIndex { $0 > row.start }
+                if i < protected.count, protected[i].start < row.end { ignored.insert(row.id) }
+            }
+        }
+        return ignored
+    }
+
+    /// Use the same snapshot for the preview, table, report, MIDI and MusicXML.
+    /// Only confirmed values with their own timing survive an expired measurement.
+    var deliveryMarks: [Mark] {
+        let ignored = supersededMusicIDs
+        let kinds: Set<String> = ["section", "lyric", "chord", "event", "note", "melody_note"]
+        return marks.compactMap { row in
+            guard kinds.contains(row.kind), !ignored.contains(row.id) else { return nil }
+            return row.analysisStale == true ? row.musicEvidence : row
+        }
+    }
+
+    /// Resolve parentage against all lines before filtering. Otherwise a word
+    /// in an overlapping instrumental line could migrate to another singer.
+    var effectiveLyricWords: [Mark] {
+        let lines = marks.filter { $0.kind == "lyric" }
+        let active = Set(lines.compactMap { line -> String? in
+            guard !line.excludesSungText, let valid = line.musicEvidence,
+                  valid.fields["label"]?.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return nil }
+            return line.id
+        })
+        return marks.filter { word in
+            guard word.kind == "word", word.analysisStale != true,
+                  word.fields["label"]?.value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                  let parent = word.owningLyricID(in: lines) else { return false }
+            return active.contains(parent)
+        }
+    }
+
     /// WhisperX creates new IDs on every pass. Carry saved IDs across a realignment so that
     /// note ownership and reviewed word-music links still refer to the same sung word.
     func alignedWordPredecessors(for incoming: [Mark], replacing previous: [Mark], lyrics: [Mark]) -> [String: Mark] {
@@ -134,7 +204,7 @@ extension SongRecord {
     }
 
     var melodyVocalActivity: [AnalysisRange] {
-        let active = marks.filter { $0.kind == "event" && $0.analysisStale != true && $0.fields["event_type"]?.value == "vocals" }
+        let active = marks.filter { $0.activeEventSource == "vocals" }
             .map { AnalysisRange(start: $0.start, end: $0.end) }
         let fixed = Self.mergedRanges(marks.filter {
             $0.kind == "melody_source" && ["original", "vocals"].contains($0.fields["audio_source"]?.confirmed)
@@ -197,16 +267,17 @@ extension SongRecord {
     /// Build relationships after the owning jobs have merged their results, so every link is
     /// to the saved ID (including retained human edits), never to a discarded worker ID.
     mutating func refreshMusicalDetails() {
-        let inputs: Set<String> = ["chord","key_region","word","lyric","melody_note","beat","rhythm_beat","downbeat","emotion","acoustic","insight"]
+        let inputs: Set<String> = ["chord","key_region","lyric","melody_note","beat","rhythm_beat","downbeat","emotion","acoustic","insight"]
+        let ignored = supersededMusicIDs
         let evidence = marks.compactMap { row -> Mark? in
-            guard inputs.contains(row.kind) else { return nil }
+            guard inputs.contains(row.kind), !ignored.contains(row.id) else { return nil }
             if row.kind == "key_region" {
                 // Unclassified legacy profiles remain available for review in the record.
                 if row.metrics["aggregate_key"] == 1 || (row.source == "librosa key profile" && row.metrics["aggregate_key"] != 0) { return nil }
             }
             return row.musicEvidence
         }
-        let groups = Dictionary(grouping: evidence, by: \.kind)
+        let groups = Dictionary(grouping: evidence + effectiveLyricWords, by: \.kind)
             .mapValues { $0.sorted { ($0.start, $0.id) < ($1.start, $1.id) } }
         let generated = Self.localDegrees(groups) + Self.wordMusic(groups) + Self.emotionTurns(groups)
         let old = marks.filter { Self.musicalDetailKinds.contains($0.kind) }
@@ -222,7 +293,7 @@ extension SongRecord {
             row.analysisStale = true
             marks.append(row)
         }
-        let validNotes = Dictionary(uniqueKeysWithValues: (groups["melody_note"] ?? []).filter { $0.metrics["midi_note"] != nil }.map { ($0.id, $0) })
+        let validNotes = Dictionary(uniqueKeysWithValues: (groups["melody_note"] ?? []).filter { MusicNotationExport.midiPitch($0) != nil }.map { ($0.id, $0) })
         for index in marks.indices where marks[index].kind == "motif_hit" {
             let ids = marks[index].relatedIDs ?? []
             let notes = ids.compactMap { validNotes[$0] }
@@ -230,7 +301,7 @@ extension SongRecord {
         }
     }
 
-    private static func pitchClass(_ label: String) -> (Int, Substring)? {
+    static func pitchClass(_ label: String) -> (Int, Substring)? {
         let spelling = label.replacingOccurrences(of: "♭", with: "b").replacingOccurrences(of: "♯", with: "#")
         guard let first = spelling.first, let base = ["C":0,"D":2,"E":4,"F":5,"G":7,"A":9,"B":11][String(first)] else { return nil }
         var suffix = spelling.dropFirst()
@@ -246,9 +317,8 @@ extension SongRecord {
         let keys = groups["key_region"] ?? []
         var result: [Mark] = []
         for chord in groups["chord"] ?? [] {
-            guard let (root, suffix) = pitchClass(chord.label) else { continue }
-            let quality = String(suffix.prefix { $0 != "/" })
-            guard ["","m","m7","7","maj7","dim","aug","sus2","sus4"].contains(quality) else { continue }
+            guard let symbol = ChordSymbol(chord.label) else { continue }
+            let quality = symbol.quality
             let choices = keys.filter { $0.overlaps(chord.start..<chord.end) }
             let edges = Set(choices.flatMap { [max(chord.start, $0.start), min(chord.end, $0.end)] }).sorted()
             for (start, end) in zip(edges, edges.dropFirst()) where start < end {
@@ -261,7 +331,7 @@ extension SongRecord {
                 guard ["major","minor","大调","小调","m"].contains(mode) else { continue }
                 let scales = ["minor","小调","m"].contains(mode) ? ["I","♭II","II","III","♯III","IV","♯IV","V","VI","♯VI","VII","♯VII"]
                     : ["I","♭II","II","♭III","III","IV","♯IV","V","♭VI","VI","♭VII","VII"]
-                var degree = scales[(root-tonic+12)%12]
+                var degree = scales[(symbol.root-tonic+12)%12]
                 if ["m","m7","dim"].contains(quality) { degree = degree.lowercased() }
                 degree += ["dim":"°","aug":"+","7":"7","m7":"7","maj7":"maj7","sus2":"sus2","sus4":"sus4"][quality] ?? ""
                 result.append(Mark(id: "degree/\(chord.id)/\(key.id)/\(start)", kind: "local_degree", start: start, end: end,

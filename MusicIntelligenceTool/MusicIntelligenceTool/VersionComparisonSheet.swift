@@ -14,7 +14,7 @@ struct VersionComparisonSheet: View {
     @State private var bEnd = 0.0
     @State private var kind = "pair"
     @State private var bSections: [Mark] = []
-    @State private var differences: [PassageDifference] = []
+    @State private var review: PassageReview?
     @State private var message: String?
     @State private var updating = false
     @State private var editingID: String?
@@ -93,14 +93,7 @@ struct VersionComparisonSheet: View {
                     } else { ProgressView().controlSize(.small); Button("取消查找") { cancelSearch() } }
                 }
                 if sameSong, kind == "pair", validA, validB, let owner {
-                    VStack(alignment: .leading) {
-                        ForEach(differences) { finding in differenceRow(finding) }
-                    }
-                    .task(id: "\(owner.revision)/\(aStart)/\(aEnd)/\(bStart)/\(bEnd)") {
-                        let a = AnalysisRange(start: aStart, end: aEnd), b = AnalysisRange(start: bStart, end: bEnd)
-                        let findings = await Task.detached(priority: .userInitiated) { owner.passageDifferences(a, b) }.value
-                        if !Task.isCancelled { differences = findings }
-                    }
+                    differencePreview(owner: owner, item: item)
                 }
                 Divider()
                 ScrollView {
@@ -165,6 +158,35 @@ struct VersionComparisonSheet: View {
                 Button("取出点") { end.wrappedValue = playhead }
             }
         }.controlSize(.small)
+    }
+
+    private func differencePreview(owner: SongRecord, item: VersionComparison) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(review?.summary ?? "正在比较两段的可用依据…")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(review?.findings ?? []) { finding in differenceRow(finding) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minHeight: 44, maxHeight: review?.findings.isEmpty == false ? 165 : 54)
+        .task(id: "\(owner.revision)/\(editingID ?? "")/\(aStart)/\(aEnd)/\(bStart)/\(bEnd)") {
+            let a = AnalysisRange(start: aStart, end: aEnd), b = AnalysisRange(start: bStart, end: bEnd)
+            var draft = VersionPassage(a: a, b: b, confirmed: false)
+            if let target = editingID ?? item.matchingPair(a: a, b: b)?.id {
+                guard let saved = item.passages.first(where: { $0.id == target }) else {
+                    review = PassageReview(unavailable: "对应区间已变化，请重新核对。")
+                    return
+                }
+                draft = saved
+                draft.confirm(a: a, b: b, sectionA: saved.sectionA, sectionB: saved.sectionB)
+            }
+            review = nil
+            let result = await Task.detached(priority: .userInitiated) { [draft] in
+                owner.passageReview(draft)
+            }.value
+            if !Task.isCancelled { review = result }
+        }
     }
 
     private func differenceRow(_ finding: PassageDifference) -> some View {
@@ -342,11 +364,19 @@ struct VersionComparisonSheet: View {
             }
             let sectionA = owner.sections.first { $0.start == a?.start && $0.end == a?.end }?.id
             let sectionB = bSections.first { $0.start == b?.start && $0.end == b?.end }?.id
-            if let editingID {
-                guard let index = version.passages.firstIndex(where: { $0.id == editingID }) else {
+            // Confirm the candidate used by the preview in place. If a search has
+            // replaced it while waiting for the writer, let the user review the new alignment.
+            let candidateID = item.matchingPair(a: a, b: b)?.id
+            if editingID == nil && candidateID != version.matchingPair(a: a, b: b)?.id {
+                throw StudioError.message("候选对应已变化，请重新核对。")
+            }
+            if let target = editingID ?? candidateID {
+                guard let index = version.passages.firstIndex(where: { $0.id == target }) else {
                     throw StudioError.message("对应区间已变化，请重新核对。")
                 }
                 version.passages[index].confirm(a: a, b: b, sectionA: sectionA, sectionB: sectionB)
+                // Explicit edits take precedence over any other automatic match at the new coordinates.
+                version.passages.removeAll { !$0.confirmed && !$0.stale && $0.a == a && $0.b == b }
             } else {
                 version.passages.append(VersionPassage(a: a, b: b, confirmed: true, sectionA: sectionA, sectionB: sectionB))
             }
@@ -427,5 +457,14 @@ struct VersionComparisonSheet: View {
             try task.run()
             message = nil
         } catch { process = nil; message = error.localizedDescription }
+    }
+}
+
+private extension VersionComparison {
+    func matchingPair(a: AnalysisRange?, b: AnalysisRange?) -> VersionPassage? {
+        guard let a, let b else { return nil }
+        let matches = passages.filter { !$0.stale && $0.a == a && $0.b == b }
+        // Older records can contain both a candidate and a manually saved copy.
+        return matches.first(where: \.confirmed) ?? matches.first
     }
 }

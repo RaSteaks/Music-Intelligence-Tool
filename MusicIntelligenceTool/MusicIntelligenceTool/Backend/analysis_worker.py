@@ -45,12 +45,18 @@ def acoustic_or_harmony(audio, kind, offset, duration, record=None):
             continue
         power = piece.mean(axis=1, dtype=np.float64)
         total = max(power.sum(), 1e-12)
-        metrics = {"rms": np.sqrt(np.mean(y[..., int(t*sr):int((t+1)*sr)]**2)),
+        block = y[..., int(t*sr):int((t+1)*sr)]
+        metrics = {"rms": np.sqrt(np.mean(block**2)),
                    "low_share": power[frequencies < 250].sum()/total,
                    "mid_share": power[(frequencies >= 250) & (frequencies < 4000)].sum()/total,
                    "high_share": power[frequencies >= 4000].sum()/total,
                    "centroid_hz": np.average(frequencies, weights=np.sqrt(piece).mean(axis=1)+1e-12),
                    "onsets_per_s": np.sum((attacks >= t) & (attacks < t+1)) / min(1, duration-t)}
+        # Side energy describes channel differences, not a count of instruments.
+        # A mono or silent window has no usable stereo field to compare.
+        if block.ndim == 2 and block.shape[0] == 2 and metrics["rms"] > 1e-6:
+            left, right = block.astype(np.float64)
+            metrics["side_share"] = np.sum((left - right)**2) / (2 * np.sum(left**2 + right**2))
         levels = loudness[int(t*10):int((t+1)*10)]
         levels = [x for x in levels if x is not None]
         if levels:
@@ -94,6 +100,14 @@ def lyrics(audio, start, duration):
     return {"marks": rows}
 
 
+def reviewed_value(field):
+    if "confirmed" in field:
+        return field["confirmed"]
+    if field.get("rejected") or (field.get("origin") or {}).get("stale"):
+        return None
+    return field.get("suggested")
+
+
 def align(audio, start, record, end):
     import whisperx
     rows = []
@@ -104,7 +118,8 @@ def align(audio, start, record, end):
         field = row["fields"].get("label", {})
         if row["fields"].get("vocal_state", {}).get("confirmed") in ("纯器乐", "有演唱但听不清"):
             continue
-        text = field.get("confirmed", "" if field.get("rejected") or row.get("analysisStale") else field.get("suggested", "")).strip()
+        value = field.get("confirmed") if row.get("analysisStale") else reviewed_value(field)
+        text = (value or "").strip()
         if not text:
             continue
         language = row["fields"].get("language", {}).get("confirmed") or os.getenv("MIT_LYRIC_LANGUAGE")
@@ -172,10 +187,13 @@ def melody_for_range(original, record, start, end, mode, scratch):
     overrides, vocal_activity = [], []
     if mode == "follow":
         for row in record.get("marks", []):
-            activity = row["fields"].get("event_type", {})
-            suggested = None if activity.get("rejected") or (activity.get("origin") or {}).get("stale") else activity.get("suggested")
-            if row["kind"] == "event" and not row.get("analysisStale") and activity.get("confirmed", suggested) == "vocals":
-                vocal_activity.append((row["start"], row["end"]))
+            if row["kind"] == "event" and not row.get("analysisStale"):
+                # Match Mark.activeEventSource: a rejected/cleared label cannot
+                # suppress instrumental lead detection in the original mix.
+                fields = row["fields"]
+                active = "label" not in fields or bool((reviewed_value(fields["label"]) or "").strip())
+                if active and reviewed_value(fields.get("event_type", {})) == "vocals":
+                    vocal_activity.append((row["start"], row["end"]))
             preferred = row["fields"].get("audio_source", {}).get("confirmed")
             if row["kind"] == "melody_source" and preferred in ("original", "vocals") and row["start"] < end and start < row["end"]:
                 overrides.append((max(start, row["start"]), min(end, row["end"]), preferred))

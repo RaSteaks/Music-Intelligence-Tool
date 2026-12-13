@@ -10,6 +10,10 @@ struct ContentView: View {
     @State private var catalogFilter = CatalogFilter.all
     @State private var catalogCache = CatalogCache()
     @State private var inspector = true
+    @State private var workspaceView = WorkspaceView.timeline
+    @State private var melodyFocusID: String?
+    @State private var savedLanes: Set<String>?
+    @State private var savedHiddenLanes: Set<String> = []
     @State private var showStatus = false
     @State private var sheet: WorkspaceSheet?
     @State private var dismissedAnalysisResult: UUID?
@@ -50,12 +54,18 @@ struct ContentView: View {
             case .cloud(let compare):
                 CloudAnalysisSheet(studio: studio, compare: compare)
             case .delivery(let song, let catalog):
-                HandoffSheet(studio: studio, song: song, catalog: catalog, onCopy: { copyForAgent(song) }, onExported: {
+                HandoffSheet(studio: studio, song: song, catalog: catalog, onReview: selectForReview,
+                             onCopy: { copyForAgent(song) }, onExported: {
                     confirm("已导出 " + $0.lastPathComponent)
                 })
             }
         }
-        .onChange(of: studio.selected) { followSelection() }
+        .onChange(of: studio.selected) {
+            if workspaceView == .melody, let row = studio.row, ["section", "melody_phrase"].contains(row.kind) {
+                melodyFocusID = row.id
+            }
+            followSelection()
+        }
         .onChange(of: studio.completedComparisonID) { if studio.completedComparisonID != nil { openCategory("models") } }
         .contentShape(Rectangle())
         .dropDestination(for: URL.self) { urls, _ in
@@ -68,6 +78,13 @@ struct ContentView: View {
             if isDropTargeted && page == .workspace { dropTarget }
         }
         .onChange(of: studio.song?.trackID) { _, trackID in
+            if let savedLanes {
+                studio.visibleKinds = savedLanes
+                studio.hiddenLanes = savedHiddenLanes
+                self.savedLanes = nil
+            }
+            workspaceView = .timeline
+            melodyFocusID = nil
             pan = 0; tab = "section"; catalogFilter = .all; receipt = nil; studio.laneScroll = 0
             showManualHint = false
             if studyTrackID != trackID { studyStep = nil; studyTrackID = nil }
@@ -108,11 +125,41 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 workspaceGuidance(song)
-                WorkspaceScopeBar(studio: studio)
+                HStack(spacing: 0) {
+                    workspaceMenu
+                    WorkspaceScopeBar(studio: studio)
+                }
                 VStack(spacing: 8) {
-                    WorkspaceTimeline(studio: studio, song: song, pan: $pan, bars: $rulerBars,
-                                      navigatorHeight: $navigatorHeight, inShortcut: inShortcut, outShortcut: outShortcut,
-                                      onSelect: selectForReview, onResize: resize)
+                    if workspaceView == .comparison {
+                        HStack {
+                            Button("同曲两段对照") { sheet = .versions(true) }
+                            Button("比较录音版本") { sheet = .versions(false) }
+                            Spacer()
+                        }.controlSize(.small)
+                    } else if workspaceView == .harmony {
+                        harmonyStrip(song)
+                    }
+                    switch workspaceView {
+                    case .melody:
+                        if melodyFocusID != nil || studio.selection != nil {
+                            HStack {
+                                Text("钢琴卷帘 · " + timeRangeText(melodyRange(song))).monospacedDigit()
+                                Spacer()
+                                Button(studio.selection == nil ? "查看全曲" : "清除选区并查看全曲") {
+                                    melodyFocusID = nil
+                                    if studio.selection != nil { studio.selection = nil }
+                                }
+                            }.font(.caption).controlSize(.small)
+                        }
+                        MelodyStudy(studio: studio, song: song, range: melodyRange(song))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case .arrangement:
+                        ArrangementStudy(studio: studio, song: song, onSelect: selectForReview)
+                    default:
+                        WorkspaceTimeline(studio: studio, song: song, pan: $pan, bars: $rulerBars,
+                                          navigatorHeight: $navigatorHeight, inShortcut: inShortcut, outShortcut: outShortcut,
+                                          onSelect: selectForReview, onResize: resize)
+                    }
                     TransportBar(studio: studio, song: song, inShortcut: inShortcut, outShortcut: outShortcut, onAdd: add)
                 }
                 .padding(12)
@@ -151,6 +198,105 @@ struct ContentView: View {
                 }
                 .inspectorColumnWidth(min: 250, ideal: 290, max: 380)
             }
+        }
+    }
+
+    private var workspaceMenu: some View {
+        Menu {
+            ForEach(WorkspaceView.allCases, id: \.self) { mode in
+                Button(mode.rawValue, systemImage: mode == workspaceView ? "checkmark" : mode.icon) {
+                    switchWorkspace(mode)
+                }
+            }
+            Divider()
+            Button("同曲两段对照…") { sheet = .versions(true) }
+            Button("比较录音版本…") { sheet = .versions(false) }
+        } label: {
+            Label(workspaceView.rawValue, systemImage: workspaceView.icon)
+        }
+        .fixedSize().controlSize(.small).padding(.leading, 12)
+        .help("切换工作区视图，返回「波形编辑」可恢复原来的轨道组合")
+    }
+
+    private func switchWorkspace(_ mode: WorkspaceView) {
+        if workspaceView == .timeline, mode != .timeline {
+            savedLanes = studio.visibleKinds
+            savedHiddenLanes = studio.hiddenLanes
+        }
+        if mode == .melody, workspaceView != .melody {
+            // Opening the melody catalogue can deselect a section. Keep its ID
+            // independently so clicking a note does not reset the roll to the entire song.
+            if let row = studio.row, ["section", "melody_phrase"].contains(row.kind) {
+                melodyFocusID = row.id
+            } else {
+                melodyFocusID = nil
+            }
+        }
+        workspaceView = mode
+        studio.laneScroll = 0
+        if mode == .timeline {
+            if let savedLanes {
+                studio.visibleKinds = savedLanes
+                studio.hiddenLanes = savedHiddenLanes
+                self.savedLanes = nil
+            }
+            catalogFilter = .all
+            return
+        }
+        studio.hiddenLanes = []
+        studio.visibleKinds = mode.tracks
+        catalogFilter = mode == .review ? .pending : .all
+        if mode == .review {
+            inspector = true
+        } else {
+            openCategory(mode.category)
+        }
+        if mode == .harmony, let song = studio.song,
+           let chord = song.marks.first(where: { $0.kind == "chord" && $0.start <= studio.position && studio.position < $0.end }) {
+            studio.selected = chord.id
+            inspector = true
+        }
+    }
+
+    private func melodyRange(_ song: SongRecord) -> ClosedRange<Double> {
+        if let selection = studio.selection, selection.lowerBound < selection.upperBound { return selection }
+        if let melodyFocusID, let row = song.marks.first(where: { $0.id == melodyFocusID }), row.start < row.end {
+            return row.timeRange
+        }
+        return 0...song.duration
+    }
+
+    @ViewBuilder private func harmonyStrip(_ song: SongRecord) -> some View {
+        if let readings = song.harmonyAnalysis, !readings.isEmpty {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 5) {
+                        ForEach(readings, id: \.chordID) { item in
+                            Button {
+                                if let chord = song.marks.first(where: { $0.id == item.chordID }) {
+                                    selectForReview(chord)
+                                    studio.audition(item.listenStart...item.listenEnd)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.label).font(.headline)
+                                    Text(item.cadence ?? item.secondaryDominant ?? item.borrowing ?? item.function ?? clockText(item.start))
+                                        .font(.caption).lineLimit(1)
+                                }.padding(6).frame(maxWidth: 170, alignment: .leading)
+                                    .background(studio.selected == item.chordID ? Tone.sound.color.opacity(0.2) : Tone.stripe.color,
+                                                in: RoundedRectangle(cornerRadius: 5))
+                            }.buttonStyle(.plain).help(item.summary)
+                        }
+                    }.padding(.bottom, 3)
+                }
+                .frame(height: 58)
+                .onChange(of: studio.selected, initial: true) {
+                    if let id = studio.selected { reader.scrollTo(id, anchor: .center) }
+                }
+            }
+        } else {
+            Button("分析调性与和弦…") { prepareAnalysis([.harmony], title: AnalysisJob.harmony.title) }
+                .controlSize(.small)
         }
     }
 
@@ -317,7 +463,7 @@ struct ContentView: View {
                     Button("导出与分享", systemImage: "square.and.arrow.up", action: openHandoff)
                     .labelStyle(.titleAndIcon)
                     .accessibilityIdentifier("handoffMenu")
-                    .help("预览记录、导出 JSON，或交给 AI 助手")
+                    .help("预览并导出乐谱、歌词、标注表、分析报告或完整记录")
                 }
                 Button("撤销", systemImage: "arrow.uturn.backward") {
                     Task { if await studio.undo() { confirm("已撤销上一步编辑") } }
@@ -669,9 +815,11 @@ private struct TimelineCanvas: View {
                      onMovePoint: studio.setPoint, onSeek: studio.seek, onPick: onSelect,
                      onRange: { studio.selection = $0; studio.seek($0.lowerBound) }, onResize: onResize, bars: bars,
                      hiddenLanes: studio.hiddenLanes, laneScroll: studio.laneScroll, waveHeight: waveHeight, onLaneScroll: { studio.laneScroll = $0 },
-                     onPan: onPan, palette: palette)
+                     onPan: onPan, palette: palette, timeline: studio.beatTimeline, onMoveBeat: { old, time in
+                         Task { await studio.editBeatGrid(.move(from: old, to: time)) }
+                     })
             .accessibilityIdentifier("waveform")
-            .help("在顶部时间尺点击或拖动可定位播放头；在波形上拖动可设置出入点。")
+            .help("拖动时间尺定位播放头，拖动波形设置出入点。显示拍点后，按住 ⇧ 拖动波形下沿的拍点可校拍。")
     }
 }
 

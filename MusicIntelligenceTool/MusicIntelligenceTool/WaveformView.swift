@@ -14,7 +14,7 @@ struct CanvasLayout {
     static let titles: [String: String] = [
         "lyric": "歌词", "word": "字词", "note": "注释", "chord": "和弦", "emotion": "情绪",
         "insight": "解读", "tempo": "速度", "repetition": "重复",
-        "groove_hit": "鼓与贝斯", "emotion_turn": "听感转折", "event:silence": "停顿", "event:vocals": "人声", "event:drums": "鼓", "event:bass": "贝斯"
+        "groove_hit": "鼓与贝斯", "emotion_turn": "听感转折", "event:silence": "停顿", "event:vocals": "人声", "event:drums": "鼓", "event:bass": "贝斯", "event:other": "其他伴奏"
     ]
 
     /// Lanes never rise above this line, so the section band, cue handles and the gutter's track menu stay clear.
@@ -40,7 +40,7 @@ struct CanvasLayout {
         var events: [String] = []
         if visible.contains("event") {
             let eventTypes = Set(record.marks.lazy.filter { $0.kind == "event" }.compactMap { $0.fields["event_type"]?.value })
-            events = ["silence", "vocals", "drums", "bass"].filter { eventTypes.contains($0) }.map { "event:" + $0 }
+            events = ["silence", "vocals", "drums", "bass", "other"].filter { eventTypes.contains($0) }.map { "event:" + $0 }
                 .filter { !hidden.contains($0) }
         }
         lanes = ordinary + events
@@ -90,7 +90,7 @@ struct WaveformView: NSViewRepresentable {
     let onPick: (Mark) -> Void
     let onRange: (ClosedRange<Double>) -> Void
     let onResize: (String, Bool, Double) -> Void
-    /// Label the ruler with bar numbers counted from detected downbeats.
+    /// Number bars from the first detected or manually assigned downbeat.
     var bars = false
     /// Event sub-lanes the person hid individually, and the first lane shown when lanes overflow.
     var hiddenLanes: Set<String> = []
@@ -100,6 +100,8 @@ struct WaveformView: NSViewRepresentable {
     /// Relative swipe distance on the navigator’s 0...1 scale. Events can arrive between SwiftUI updates.
     var onPan: (Double) -> Void = { _ in }
     var palette = WavePalette.teal
+    var timeline: BeatTimeline?
+    var onMoveBeat: (Double, Double) -> Void = { _, _ in }
 
     func makeNSView(context: Context) -> WaveCanvas {
         let view = WaveCanvas()
@@ -145,13 +147,18 @@ final class WaveCanvas: NSView {
                 if recordChanged { refreshCaches(input) }
                 if recordChanged || oldValue?.visible != input.visible || oldValue?.selected != input.selected {
                     // Keep hidden analysis tracks out of the per-frame viewport scan during a swipe.
+                    let words = input.visible.contains("word") ? Set(input.record.effectiveLyricWords.map(\.id)) : []
                     drawableMarks = input.record.marks.filter { row in
                         guard row.analysisStale != true || row.reviewed else { return false }
+                        if row.kind == "word" { return words.contains(row.id) }
+                        if row.kind == "beat" || row.kind == "rhythm_beat" {
+                            return row.kind == self.timeline.beatKind && input.visible.contains("beat")
+                        }
                         if row.kind == "insight" {
                             return row.id == input.selected && (input.visible.contains("insight")
                                 || (input.visible.contains("event") && row.fields["category"]?.value == "event"))
                         }
-                        return input.visible.contains(row.kind) || (row.kind == "rhythm_beat" && input.visible.contains("beat"))
+                        return input.visible.contains(row.kind)
                     }
                 }
             }
@@ -170,6 +177,7 @@ final class WaveCanvas: NSView {
     private var anchor: Double?
     private var dragTime: Double?
     private var resizing: (String, Bool)?
+    private var movingBeat: Double?
     private var movingPoint: CueEdge?
     private var seeking = false
     private var keyMonitor: Any?
@@ -184,8 +192,7 @@ final class WaveCanvas: NSView {
     private var chords: [Mark] = []
     private var sectionSummaries: [String: String] = [:]
     private var formLetters: [String: String] = [:]
-    private var downbeats: [Double] = []
-    private var beats: [Double] = []
+    private var timeline = BeatTimeline([])
     private var developing: [String: Date] = [:]
     private var developTimer: Timer?
     private static let developDuration = 0.6
@@ -310,9 +317,7 @@ final class WaveCanvas: NSView {
             letters[row.id] = byName[key]
         }
         formLetters = letters
-        downbeats = i.record.marks.filter { $0.kind == "downbeat" && $0.analysisStale != true }.map(\.start).sorted()
-        let beatKind = i.record.marks.contains { $0.kind == "beat" && $0.analysisStale != true } ? "beat" : "rhythm_beat"
-        beats = i.record.marks.filter { $0.kind == beatKind && $0.analysisStale != true }.map(\.start).sorted()
+        timeline = i.timeline ?? BeatTimeline(i.record.marks)
     }
 
     private func x(_ time: Double) -> CGFloat {
@@ -323,11 +328,8 @@ final class WaveCanvas: NSView {
         guard let i = input else { return 0 }
         let span = i.window.upperBound-i.window.lowerBound
         let t = i.window.lowerBound + min(1, max(0, x/max(1, bounds.width))) * span
-        guard snap, i.snap, !beats.isEmpty else { return t }
-        let right = beats.partitionIndex { $0 >= t }
-        let leftBeat = beats[max(0, right - 1)]
-        let rightBeat = beats[min(right, beats.count - 1)]
-        let nearest = abs(leftBeat - t) <= abs(rightBeat - t) ? leftBeat : rightBeat
+        guard snap, i.snap, let index = timeline.nearestIndex(to: t) else { return t }
+        let nearest = timeline.beats[index]
         return abs(nearest - t) < 7 * span / bounds.width ? nearest : t
     }
     private func line(_ a: NSPoint, _ b: NSPoint, _ color: NSColor, width: CGFloat = 1, dash: [CGFloat] = []) {
@@ -459,7 +461,13 @@ final class WaveCanvas: NSView {
         guard let i = input else { return }
         var entry = i.inPoint
         var exit = i.outPoint
-        if let movingPoint, let dragTime {
+        if movingBeat != nil, let dragTime {
+            let xx = x(dragTime)
+            line(.init(x: xx, y: 18), .init(x: xx, y: laneLayout(i).waveBottom), Tone.sound.ns, width: 2)
+            let labelX = max(0, min(xx + 4, bounds.width - 80))
+            text(String(format: "%.3f s", dragTime), NSRect(x: labelX, y: 4, width: 80, height: 15),
+                 font: Typeface.digits(10, weight: .medium), color: Tone.sound.ns)
+        } else if let movingPoint, let dragTime {
             if movingPoint == .entry { entry = dragTime } else { exit = dragTime }
         } else if !seeking, resizing == nil, let a = anchor, let b = dragTime {
             entry = min(a, b); exit = max(a, b)
@@ -477,8 +485,9 @@ final class WaveCanvas: NSView {
         let span = i.window.upperBound - i.window.lowerBound
         let labelFont = Typeface.digits(10)
         let grid = Tone.rule.ns.withAlphaComponent(0.7)
-        if i.bars, downbeats.count > 1, let first = downbeats.first, let last = downbeats.last {
-            let barSeconds = (last - first) / Double(downbeats.count - 1)
+        let downbeats = timeline.downbeats
+        if i.bars, let first = downbeats.first, let last = downbeats.last {
+            let barSeconds = downbeats.count > 1 ? (last - first) / Double(downbeats.count - 1) : span
             let pixelsPerBar = barSeconds * Double(bounds.width) / span
             let step = [1, 2, 4, 8, 16, 32, 64, 128].first { Double($0) * pixelsPerBar > 44 } ?? 256
             for (n, t) in downbeats.enumerated() where i.window.contains(t) {
@@ -593,9 +602,12 @@ final class WaveCanvas: NSView {
             let alpha = developAlpha(row.kind)
             if ["beat", "downbeat", "onset", "rhythm_beat"].contains(row.kind) {
                 let length: CGFloat = row.kind == "downbeat" ? 22 : row.kind == "onset" ? 7 : 12
-                let color = row.kind == "downbeat" ? Tone.ink.ns.withAlphaComponent(0.55 * alpha)
-                    : Tone.pencil.ns.withAlphaComponent((row.kind == "onset" ? 0.3 : 0.45) * alpha)
-                line(.init(x: xx, y: mid + half), .init(x: xx, y: mid + half - length), color)
+                let manual = row.startConfirmed && row.isBeatPoint
+                let color: NSColor
+                if manual { color = Tone.human.ns }
+                else if row.kind == "downbeat" { color = Tone.ink.ns.withAlphaComponent(0.55 * alpha) }
+                else { color = Tone.pencil.ns.withAlphaComponent((row.kind == "onset" ? 0.3 : 0.45) * alpha) }
+                line(.init(x: xx, y: mid + half), .init(x: xx, y: mid + half - length), color, width: manual ? 2 : 1)
             } else if row.kind == "pitch", row.analysisStale != true, let pitch = row.metrics["midi_pitch"] {
                 let y = mid + half - (pitch - pitchLow)/(pitchHigh - pitchLow)*half*2
                 line(.init(x: xx, y: y), .init(x: x(row.end), y: y), (row.fields["audio_source"]?.value == "vocals" ? Tone.machine.ns : Tone.sound.ns).withAlphaComponent(alpha), width: 1.5)
@@ -755,11 +767,7 @@ final class WaveCanvas: NSView {
 
     private func hoverText(_ t: Double) -> String {
         var parts = [clockText(t)]
-        let bar = downbeats.partitionIndex { $0 > t } - 1
-        if bar >= 0 {
-            let beat = beats.partitionIndex { $0 > t } - beats.partitionIndex { $0 >= downbeats[bar] - 0.01 }
-            parts.append("第 \(bar + 1) 小节" + (beat > 0 ? "第 \(beat) 拍" : ""))
-        }
+        if let position = timeline.position(at: t) { parts.append(position) }
         if let section = sections.first(where: { $0.start <= t && t < $0.end }) { parts.append(section.label) }
         if let chord = chords.first(where: { $0.start <= t && t < $0.end }) {
             parts.append(chord.label)
@@ -780,7 +788,7 @@ final class WaveCanvas: NSView {
         let p = convert(event.locationInWindow, from: nil)
         window?.makeFirstResponder(self)
         anchor = time(p.x,snap: false); dragTime = nil; resizing = nil
-        movingPoint = nil; picked = nil
+        movingPoint = nil; movingBeat = nil; picked = nil
         // Fix the gesture at mouse-down so crossing into the waveform cannot turn a seek into a selection.
         seeking = rulerRect.contains(p)
         overlay.needsDisplay = true
@@ -791,6 +799,17 @@ final class WaveCanvas: NSView {
             }
             movingPoint = hitPoint(p, in: i)
             if movingPoint != nil { return }
+            // Reserve only Shift-drag on a visible tick. Ordinary drags must
+            // still create selections, even in a dense or zoomed-out grid.
+            if event.modifierFlags.contains(.shift), i.visible.contains("beat"), let anchor,
+               let index = timeline.nearestIndex(to: anchor) {
+                let beat = timeline.beats[index]
+                let bottom = laneLayout(i).waveBottom
+                if p.y >= bottom - 22, p.y <= bottom + 2, abs(x(beat) - p.x) <= 5 {
+                    movingBeat = beat
+                    return
+                }
+            }
         }
         picked = hits.last(where: { $0.rect.contains(p) })?.row
         for hit in hits where hit.rect.insetBy(dx: -5,dy: 0).contains(p) {
@@ -815,7 +834,8 @@ final class WaveCanvas: NSView {
             scrub(to: time(convert(event.locationInWindow, from: nil).x, snap: false))
             return
         }
-        let t = time(convert(event.locationInWindow, from: nil).x,snap: !event.modifierFlags.contains(.option))
+        let t = time(convert(event.locationInWindow, from: nil).x,
+                     snap: movingBeat == nil && !event.modifierFlags.contains(.option))
         if let edge = movingPoint, let i = input {
             let limit = edge == .entry ? min(t, i.outPoint ?? t) : max(t, i.inPoint ?? t)
             dragTime = limit
@@ -829,7 +849,7 @@ final class WaveCanvas: NSView {
     override func mouseUp(with event: NSEvent) {
         defer {
             let wasResizing = resizing != nil
-            anchor = nil; dragTime = nil; resizing = nil; movingPoint = nil; picked = nil; seeking = false
+            anchor = nil; dragTime = nil; resizing = nil; movingPoint = nil; movingBeat = nil; picked = nil; seeking = false
             overlay.needsDisplay = true
             if wasResizing { updatePlayhead() }
         }
@@ -839,23 +859,14 @@ final class WaveCanvas: NSView {
         }
         if movingPoint != nil { return }
         guard let i = input, let a = anchor else { return }
-        if let b = dragTime, let edge = resizing { i.onResize(edge.0,edge.1,b) }
+        if let beat = movingBeat {
+            if let b = dragTime, b != beat { i.onMoveBeat(beat, b) }
+            else { i.onSeek(beat) }
+        }
+        else if let b = dragTime, let edge = resizing { i.onResize(edge.0,edge.1,b) }
         else if let b = dragTime, abs(x(a)-x(b)) > 3 { i.onRange(min(a,b)...max(a,b)) }
         else if let row = picked { i.onPick(row) }
         else { i.onSeek(a) }
-    }
-}
-
-private extension Array where Element == Double {
-    /// First matching index in sorted times, or endIndex if all times precede the boundary.
-    func partitionIndex(where matches: (Double) -> Bool) -> Int {
-        var low = startIndex
-        var high = endIndex
-        while low < high {
-            let mid = low + (high - low) / 2
-            if matches(self[mid]) { high = mid } else { low = mid + 1 }
-        }
-        return low
     }
 }
 

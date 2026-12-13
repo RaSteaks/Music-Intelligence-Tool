@@ -10,6 +10,7 @@ struct TransportBar: View {
     let inShortcut: String
     let outShortcut: String
     let onAdd: (String) -> Void
+    @State private var editingBeats = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -35,12 +36,8 @@ struct TransportBar: View {
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            listening
-                            Spacer(minLength: 8)
-                            zoom
-                        }
-                        marking
+                        listening
+                        HStack(spacing: 10) { marking; Spacer(minLength: 8); zoom }
                     }
                 }
             }
@@ -86,6 +83,16 @@ struct TransportBar: View {
             Toggle("吸附", isOn: $studio.snap).toggleStyle(.button)
                 .accessibilityLabel("吸附拍点")
                 .help("拖动编辑时吸附到最近的拍点；按住 Option 临时关闭")
+            Toggle(isOn: $studio.metronomeEnabled) {
+                Label("节拍器", systemImage: "metronome").labelStyle(.iconOnly)
+            }
+            .toggleStyle(.button)
+            .disabled(studio.beatTimeline.beats.isEmpty)
+            .help(studio.beatTimeline.beats.isEmpty ? "分析或手动添加拍点后可使用节拍器" : "播放时叠加节拍器，小节第一拍使用高音")
+            Button("校拍", systemImage: song.beatGridLocked == true ? "lock.fill" : "slider.horizontal.3") { editingBeats = true }
+                .accessibilityValue(song.beatGridLocked == true ? "拍网已锁定" : "拍网未锁定")
+                .help("校正拍点和小节第一拍，或按 BPM 重建选区拍网")
+                .popover(isPresented: $editingBeats) { BeatEditor(studio: studio) }
         }
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -116,17 +123,24 @@ struct TransportBar: View {
     }
 }
 
-/// Minutes and seconds large and light, hundredths smaller. Only this view follows the playhead every frame.
+/// Keep both readouts here so playback does not invalidate the entire transport bar.
 private struct PlayheadClock: View {
     let studio: Studio
 
     var body: some View {
         let text = clockText(studio.cursor)
         let dot = text.lastIndex(of: ".") ?? text.endIndex
-        (Text(text[..<dot]).font(.system(size: 17, weight: .light).monospacedDigit())
-            + Text(text[dot...]).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary))
-            .fixedSize()
-            .accessibilityIdentifier("playheadTime")
+        VStack(alignment: .leading, spacing: 1) {
+            (Text(text[..<dot]).font(.system(size: 17, weight: .light).monospacedDigit())
+                + Text(text[dot...]).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary))
+                .fixedSize()
+                .accessibilityIdentifier("playheadTime")
+            if !studio.beatTimeline.downbeats.isEmpty {
+                Text(studio.beatTimeline.position(at: studio.cursor) ?? "首小节前")
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8).frame(width: 88, alignment: .leading)
+            }
+        }
     }
 }
 

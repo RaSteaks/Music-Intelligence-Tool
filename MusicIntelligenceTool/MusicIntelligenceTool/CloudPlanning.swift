@@ -207,13 +207,16 @@ extension SongRecord {
         sectionMetrics(in: [range])
     }
 
-    func sectionMetrics(in ranges: [AnalysisRange], containedSamplesOnly: Bool = false, includingEmotion: Bool = false) -> [String: Double] {
+    func sectionMetrics(in ranges: [AnalysisRange], containedSamplesOnly: Bool = false, includingEmotion: Bool = false,
+                        includingArrangement: Bool = false) -> [String: Double] {
         let selected = Self.mergedRanges(ranges)
         let duration = selected.reduce(0) { $0 + $1.duration }
         guard duration > 0 else { return [:] }
         var result: [String: Double] = [:]
         var measurements = ["short_lufs", "rms", "low_share", "onsets_per_s", "centroid_hz"].map { ("acoustic", $0) } + [("tempo", "tempo_bpm"), ("pitch", "midi_pitch")]
         if includingEmotion { measurements += [("emotion", "valence"), ("emotion", "arousal")] }
+        // Keep local arrangement views independent of existing remote request snapshots.
+        if includingArrangement { measurements += [("acoustic", "mid_share"), ("acoustic", "high_share"), ("acoustic", "side_share")] }
         for (kind, key) in measurements {
             let samples = marks.filter { row in
                 row.kind == kind && row.analysisStale != true && selected.contains { scope in
@@ -231,17 +234,26 @@ extension SongRecord {
                 result["coverage_" + key] = min(1, weight / duration)
             }
         }
-        for source in ["vocals", "drums", "bass", "silence"] {
+        let sources = ["vocals", "drums", "bass", "silence"] + (includingArrangement ? ["other"] : [])
+        for source in sources {
             let measured = (coverage?["events"] ?? []).filter { $0.source == source }
                 .flatMap { span in selected.map { AnalysisRange(start: max($0.start, span.start), end: min($0.end, span.end)) } }
                 .filter { $0.duration > 0 }
             let covered = Self.unionDuration(measured)
             guard covered > 0 else { continue }
-            let active = marks.filter { $0.kind == "event" && $0.analysisStale != true && $0.fields["event_type"]?.value == source }
+            let active = marks.filter { $0.activeEventSource == source }
                 .flatMap { row in measured.map { AnalysisRange(start: max(row.start, $0.start), end: min(row.end, $0.end)) } }
                 .filter { $0.duration > 0 }
             result[source + "_activity_fraction"] = min(1, Self.unionDuration(active) / covered)
             result[source + "_coverage"] = min(1, covered / duration)
+        }
+        if includingArrangement {
+            // With complete common coverage, summing time fractions equals the
+            // time average of simultaneous active stems. Missing tracks are unknown.
+            let tracks = ["vocals", "drums", "bass", "other"]
+            if tracks.allSatisfy({ result[$0 + "_coverage", default: 0] >= 0.99999 }) {
+                result["mean_active_stems"] = tracks.reduce(0.0) { $0 + result[$1 + "_activity_fraction", default: 0] }
+            }
         }
         return result
     }

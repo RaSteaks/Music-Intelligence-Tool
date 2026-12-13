@@ -3,7 +3,7 @@ import CryptoKit
 
 extension SongRecord {
     static func motifSignature(_ notes: [Mark]) -> String {
-        let inputs = notes.map { "\($0.id)/\($0.start)/\($0.end)/\($0.metrics["midi_note"] ?? -1)" }.joined(separator: "|")
+        let inputs = notes.map { "\($0.id)/\($0.start)/\($0.end)/\(Double(MusicNotationExport.midiPitch($0) ?? -1))" }.joined(separator: "|")
         return SHA256.hash(data: Data(inputs.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -11,9 +11,14 @@ extension SongRecord {
     /// Sample both in note order. Adjacent candidate lengths allow a short ornament or omission.
     func motifMatches(in query: ClosedRange<Double>) throws -> [Mark] {
         guard query.lowerBound > 0 || query.upperBound < duration else { throw StudioError.message("请先选中一段乐句，在其余位置查找再现。") }
-        let notes = marks.filter { $0.kind == "melody_note" }.compactMap(\.musicEvidence)
-            .filter { $0.metrics["midi_note"] != nil && $0.end > $0.start }
-            .sorted { $0.start < $1.start }
+        // Keep the measured frequency in the record, but search the corrected
+        // note sequence that the user hears in the roll and exports to MIDI.
+        let notes = deliveryMarks.compactMap { row -> Mark? in
+            guard row.kind == "melody_note", row.end > row.start, let pitch = MusicNotationExport.midiPitch(row) else { return nil }
+            var effective = row
+            effective.metrics["midi_note"] = Double(pitch)
+            return effective
+        }.sorted { $0.start < $1.start }
         let selected = notes.filter { query.contains(($0.start+$0.end)/2) }
         guard selected.count >= 3 else { throw StudioError.message("请选择至少三个已检出的旋律音符，可先运行「主导旋律与音域」。") }
         let reference = ArraySlice(selected)

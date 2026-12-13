@@ -37,10 +37,14 @@ def analyze_harmony(audio, offset, duration, record=None):
     active = rms >= max(1e-4, float(rms.max()) * .001)
     global_key = key_candidate(chroma[:, active].mean(axis=1)) if np.any(active) else None
     saved = (record or {}).get("marks", [])
-    beats = sorted({row["start"] - offset for row in saved if row["kind"] == "beat" and offset < row["start"] < offset + duration})
-    if len(beats) < 2:
-        beats = sorted({row["start"] - offset for row in saved if row["kind"] == "rhythm_beat" and offset < row["start"] < offset + duration})
-    synchronized = len(beats) >= 2
+    beats = sorted({row["start"] - offset for row in saved if row["kind"] == "beat"
+                    and not row.get("analysisStale") and offset < row["start"] < offset + duration})
+    locked = (record or {}).get("beatGridLocked", False)
+    if len(beats) < 2 and not locked:
+        beats = sorted({row["start"] - offset for row in saved if row["kind"] == "rhythm_beat"
+                        and not row.get("analysisStale") and offset < row["start"] < offset + duration})
+    # Even one manual beat can explicitly divide a short selection into two chords.
+    synchronized = len(beats) >= (1 if locked else 2)
     boundaries = [0] + (beats if synchronized else list(np.arange(.5, duration, .5))) + [duration]
     templates, metadata = [], []
     for root in range(12):
@@ -49,22 +53,25 @@ def analyze_harmony(audio, offset, duration, record=None):
             vector = np.zeros(12); vector[notes] = 1 / np.sqrt(len(notes))
             templates.append(vector); metadata.append((root, quality, notes))
     templates = np.array(templates)
-    windows, scores, basses = [], [], []
+    windows, scores = [], []
     frequencies = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     for lo, hi in zip(boundaries, boundaries[1:]):
         a, b = int(lo * sr / hop), min(chroma.shape[1], max(int(hi * sr / hop), int(lo * sr / hop) + 1))
         if hi - lo < .08 or a >= b or np.mean(active[a:b]) < .5:
-            windows.append((lo, hi)); scores.append(np.zeros(len(templates))); basses.append(None); continue
+            windows.append((lo, hi, None, None)); scores.append(np.zeros(len(templates))); continue
         energy = chroma[:, a:b].mean(axis=1)
         similarities = templates @ (energy / max(np.linalg.norm(energy), 1e-12))
         average = power[:, a:b].mean(axis=1)
         peaks, _ = find_peaks(average)
         low = [p for p in peaks if 50 <= frequencies[p] <= 350 and average[p] > average.max() * .06]
-        bass = int(round(librosa.hz_to_midi(frequencies[min(low)]))) % 12 if low else None
+        bass_hz = frequencies[min(low)] if low else None
+        bass = int(round(librosa.hz_to_midi(bass_hz))) % 12 if bass_hz is not None else None
         # A small bass prior resolves suspended-chord root ambiguities; it is
         # too small to turn a poor pitch-class match into a valid chord.
         similarities += np.array([.035 if bass == root else 0 for root, _, _ in metadata])
-        windows.append((lo, hi)); scores.append(similarities); basses.append(bass)
+        # Decoding happens after the spectrum loop. Keep the selected peak
+        # with its own window, including windows without a usable low peak.
+        windows.append((lo, hi, bass, bass_hz)); scores.append(similarities)
     scores = np.array(scores)
     if not len(scores):
         return {"marks": [], "key": None}
@@ -81,21 +88,26 @@ def analyze_harmony(audio, offset, duration, record=None):
         state = int(parents[state]); path.append(state)
     path.reverse()
     rows = []
-    for index, ((lo, hi), state) in enumerate(zip(windows, path)):
+    for index, ((lo, hi, bass, bass_hz), state) in enumerate(zip(windows, path)):
         ranked = np.argsort(scores[index])[::-1]
         score = float(scores[index, state])
         margin = score - float(np.max(np.delete(scores[index], state)))
         if score < .72 or state != ranked[0] or margin < .018:
             continue
         root, quality, notes = metadata[state]
-        bass = basses[index]
         label = NAMES[root] + quality
         if bass is not None and bass in notes and bass != root:
             label += "/" + NAMES[bass]
         metrics = {"template_similarity": min(1, score), "template_margin": margin,
                    "root_pc": root, "beat_synchronized": float(synchronized)}
+        # Only retain a low spectral peak supported by every constituent window.
+        # An unslashed chord by itself is not evidence of a root-position bass.
+        if bass_hz is not None and bass in notes and 25 <= bass_hz <= 250:
+            metrics["bass_pc"] = bass
         if rows and rows[-1]["fields"]["label"]["suggested"] == label and abs(rows[-1]["end"] - (offset + lo)) < 1e-6:
             rows[-1]["end"] = offset + hi
+            if rows[-1]["metrics"].get("bass_pc") != metrics.get("bass_pc"):
+                rows[-1]["metrics"].pop("bass_pc", None)
             for key in ("template_similarity", "template_margin"):
                 rows[-1]["metrics"][key] = min(rows[-1]["metrics"][key], metrics[key])
         else:
